@@ -1,0 +1,25 @@
+# Vivado generated directories
+.Xil/
+*.cache/
+*.runs/
+*.sim/
+*.gen/
+*.hw/
+*.ip_user_files/
+
+# Simulation and log files
+*.wdb
+*.vcd
+*.log
+*.jou
+*.pb
+
+# Python and C++ build outputs
+__pycache__/
+*.pyc
+build/
+*.o
+*.exe
+
+# Editor files
+.vscode/
