@@ -1,4 +1,4 @@
-module relaxation_engine(
+module relaxation_engine_bram(
     input logic clk,
     input logic rst_n,
     input logic start,
@@ -9,23 +9,48 @@ module relaxation_engine(
     output logic done
 );
 
-typedef enum logic [2:0] {
+bram current_memory (
+    .clk(clk),
+    .read_addr(current_read_addr),
+    .read_data(current_read_data),
+    .write_enable(current_write_enable),
+    .write_addr(current_write_addr),
+    .write_data(current_write_data)
+);
+
+bram next_memory (
+    .clk(clk),
+    .read_addr(next_read_addr),
+    .read_data(next_read_data),
+    .write_enable(next_write_enable),
+    .write_addr(next_write_addr),
+    .write_data(next_write_data)
+);
+
+typedef enum logic [3:0] {
     IDLE,
     INIT,
-    RELAX,
+    RELAX_READ,
+    RELAX_UPDATE,
     CHECK,
-    COMMIT,
+    COMMIT_READ,
+    COMMIT_WRITE,
     DONE
 } state_t;
 
 state_t state, next_state;
-logic RelaxFinished; // Relaxation finished signal
 logic DistChanged; // Distance changed signal
 logic [3:0] CommitIndex; // Index for iterating through vertices
 logic [3:0] InitIndex; // Index for iterating through initial vertices
 
-logic [7:0] current_dist [0:15]; // Current distances for vertices
-logic [7:0] next_dist [0:15]; // New distances for vertices
+logic [3:0] current_read_addr, next_read_addr; //BRAM read address
+logic [7:0] current_read_data, next_read_data; //BRAM read data
+
+logic [3:0] current_write_addr, next_write_addr; //BRAM write address
+logic [7:0] current_write_data, next_write_data; //BRAM write data
+
+logic current_write_enable, next_write_enable; // BRAM write enable signal
+
 logic [8:0] candidate_dist; // Candidate distance for relaxation (9 bits to handle overflow)
 logic should_update; // Flag to indicate if distance should be updated
 
@@ -41,19 +66,17 @@ logic [3:0] edge_source;
 logic [3:0] edge_destination;
 logic [3:0] edge_weight;
 
-
 assign done = (state == DONE);
 assign busy = (state != IDLE && state != DONE);
 assign edge_data = edge_rom[EdgeIndex];
 assign edge_source = edge_data[11:8];
 assign edge_destination = edge_data[7:4];
 assign edge_weight = edge_data[3:0];
-assign RelaxFinished = (EdgeIndex == 6'd47); // Relaxation finished after processing all edges
 
-assign candidate_dist = current_dist[edge_source] + edge_weight; // Calculate candidate distance
-assign should_update = ((state == RELAX) && (current_dist[edge_source] < 8'd255) && (candidate_dist < next_dist[edge_destination])); // Check if candidate distance is better
+assign candidate_dist = current_read_data + edge_weight; // Calculate candidate distance
+assign should_update = ((state == RELAX_UPDATE) && (current_read_data < 8'd255) && (candidate_dist < next_read_data)); // Check if candidate distance is better
 
-assign read_distance = current_dist[read_vertex]; // Output the distance for the requested vertex
+assign read_distance = current_read_data; // Output the distance for the requested vertex
 
 initial begin
     edge_rom[0] = 12'h018; // Edge from vertex 0 to 1 with weight 8
@@ -123,42 +146,46 @@ always_ff @(posedge clk or negedge rst_n) begin
             EdgeIndex <= 0; // Reset edge index for new operation
             DistChanged <= 0; // Reset distance changed flag
         end
+
         if (state == INIT) begin
             InitIndex <= InitIndex + 1; // Increment InitIndex for next initial vertex
-            if (InitIndex == source_reg) begin
-                current_dist[InitIndex] <= 8'd0; // Distance to source is 0
-                next_dist[InitIndex] <= 8'd0; // Distance to source is 0
-            end else begin
-                current_dist[InitIndex] <= 8'd255; // Initialize other vertices to infinity (255)
-                next_dist[InitIndex] <= 8'd255; // Initialize other vertices to infinity (255)
-            end
-        end
-        if (state == COMMIT) begin
-            CommitIndex <= CommitIndex + 1; // Increment CommitIndex for next vertex
-            current_dist[CommitIndex] <= next_dist[CommitIndex]; // Commit the updated distances
-            DistChanged <= 0; // Reset distance changed flag for next iteration
         end
 
-        if (state == RELAX) begin
+        if (state == RELAX_UPDATE) begin
+            if (should_update) begin
+                DistChanged <= 1'd1;
+            end
+
             if (EdgeIndex == 6'd47) begin
                 EdgeIndex <= 6'd0;
             end
             else begin
                 EdgeIndex <= EdgeIndex + 1'b1;
             end
-
-            if (should_update) begin
-                next_dist[edge_destination] <= candidate_dist; // Update the distance if candidate is better
-                DistChanged <= 1'd1; // Set flag to indicate distance has changed
+        end
+        if (state == COMMIT_WRITE) begin
+            if (CommitIndex == 4'd15) begin
+                CommitIndex <= 4'd0; // Reset CommitIndex after committing all vertices
+                DistChanged <= 1'd0; // Reset distance changed flag for next iteration
+            end else begin
+                CommitIndex <= CommitIndex + 1; // Increment CommitIndex for next vertex
             end
         end
+
     end
 end
 
 always_comb begin
     // Default assignments
     next_state = state; // Default to current state
-
+    current_write_enable = 1'b0; // Disable writing to BRAM
+    next_write_enable = 1'b0; // Disable writing to BRAM
+    current_read_addr = read_vertex;
+    next_read_addr = 4'd0;
+    current_write_addr = 4'd0;
+    next_write_addr = 4'd0;
+    current_write_data = 8'd0;
+    next_write_data = 8'd0;
     case (state)
         IDLE: begin
             if (start) begin
@@ -170,18 +197,42 @@ always_comb begin
         end
         INIT: begin
             if (InitIndex == 4'd15) begin
-                next_state = RELAX; // All vertices initialized
+                next_state = RELAX_READ; // All vertices initialized
             end else begin
                 next_state = INIT; // Still initializing
             end
 
-        end
-        RELAX: begin
-            // Perform relaxation on the graph edges
-            if (RelaxFinished) begin
-                next_state = CHECK;
+            current_write_enable = 1'b1; // Enable writing to BRAM during initialization
+            next_write_enable = 1'b1; // Enable writing to BRAM during initialization
+
+            current_write_addr = InitIndex; // Set write address to current InitIndex
+            next_write_addr = InitIndex; // Set write address to current InitIndex
+
+            if (InitIndex == source_reg) begin
+                current_write_data = 8'd0; // Distance to source is 0
+                next_write_data = 8'd0; // Distance to source is 0
             end else begin
-                next_state = RELAX;
+                current_write_data = 8'd255; // Initialize other vertices to infinity (255)
+                next_write_data = 8'd255; // Initialize other vertices to infinity (255)
+            end
+        end
+        RELAX_READ: begin
+            current_read_addr = edge_source;
+            next_read_addr = edge_destination;
+            next_state = RELAX_UPDATE;
+        end
+        RELAX_UPDATE: begin
+            if (should_update) begin
+                next_write_enable = 1;
+                next_write_addr = edge_destination;
+                next_write_data = candidate_dist[7:0];
+            end
+
+            if (EdgeIndex == 6'd47) begin
+                next_state = CHECK;
+            end
+            else begin
+                next_state = RELAX_READ;
             end
         end
         CHECK: begin
@@ -189,20 +240,31 @@ always_comb begin
             if (!DistChanged) begin
                 next_state = DONE;
             end else begin
-                next_state = COMMIT; // Continue committing if not done
+                next_state = COMMIT_READ; // Continue committing if not done
             end
         end
-        COMMIT: begin
+        COMMIT_READ: begin
+            next_read_addr = CommitIndex; // Read the next vertex to commit
+            next_state = COMMIT_WRITE; // Continue committing
+        end
+        COMMIT_WRITE: begin
+            current_write_enable = 1'b1; // Enable writing to BRAM during commit
+            current_write_addr = CommitIndex; // Set write address to current CommitIndex
+            current_write_data = next_read_data; // Write the updated distance to BRAM
             if (CommitIndex == 4'd15) begin
-                next_state = RELAX; // All vertices processed, go to CHECK
+                next_state = RELAX_READ; // All vertices committed, go back to relaxation
             end else begin
-                next_state = COMMIT; // Continue committing
+                next_state = COMMIT_READ; // Continue committing
             end
         end
         DONE: begin
             next_state = IDLE; // Return to IDLE after completion
         end
-        default: next_state = IDLE; // Default case
+        default: begin
+            next_state = IDLE; // Default case
+            current_write_enable = 1'b0; // Disable writing to BRAM
+            next_write_enable = 1'b0; // Disable writing to BRAM
+        end
     endcase
 end
 
