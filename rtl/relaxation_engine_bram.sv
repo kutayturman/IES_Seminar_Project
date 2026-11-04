@@ -1,13 +1,13 @@
 
 module relaxation_engine_bram #(
-    parameter int NUM_VERTICES = 64,
-    parameter int NUM_EDGES    = 224,
-    parameter int DIST_W       = 8,
+    parameter int NUM_VERTICES = 1440,
+    parameter int NUM_EDGES    = 15232,
+    parameter int DIST_W       = 11,
     parameter int WEIGHT_W     = 4,
 
-    parameter int VERTEX_W = $clog2(NUM_VERTICES), // 4 bits for vertex index (0-15)
-    parameter int EDGE_W   = $clog2(NUM_EDGES), // 6 bits for edge index (0-47)
-    parameter int EDGE_DATA_W = 2*VERTEX_W + WEIGHT_W // 12 bits for edge data (4 bits source, 4 bits destination, 4 bits weight)
+    parameter int VERTEX_W = $clog2(NUM_VERTICES), // 11 bits for vertex index (0-1439)
+    parameter int EDGE_W   = $clog2(NUM_EDGES), // 14 bits for edge index (0-15231)
+    parameter int EDGE_DATA_W = 2*VERTEX_W + WEIGHT_W // 16 bits for edge data (8 bits source, 8 bits destination, 4 bits weight)
 )(
     input  logic clk,
     input  logic rst_n,
@@ -76,7 +76,7 @@ logic should_update; // Flag to indicate if distance should be updated
 logic [VERTEX_W-1:0] source_reg;
 
 logic [EDGE_DATA_W-1:0] edge_rom [0:NUM_EDGES-1]; // ROM for storing graph edges 
-// (48 edges, each with 12 bits: 4 bits for source, 4 bits for destination, 4 bits for weight)
+// (960 edges, each with 16 bits: 8 bits for source, 8 bits for destination, 4 bits for weight)
 
 logic [EDGE_W-1:0] EdgeIndex; // Index for iterating through edges
 
@@ -98,7 +98,7 @@ assign should_update = ((state == RELAX_UPDATE) && (current_read_data != '1) && 
 assign read_distance = current_read_data; // Output the distance for the requested vertex
 
 initial begin
-    $readmemh("graph64.mem", edge_rom);
+    $readmemh("graph1440.mem", edge_rom);
 end
 
 always_ff @(posedge clk or negedge rst_n) begin

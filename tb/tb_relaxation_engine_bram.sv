@@ -1,17 +1,37 @@
 `timescale 1ns / 1ps
 
 module tb_relaxation_engine_bram;
+    localparam int NUM_VERTICES = 1440;
+    localparam int NUM_EDGES    = 15232;
+    localparam int DIST_W       = 11;
+    localparam int WEIGHT_W     = 4;
+    localparam int VERTEX_W     = $clog2(NUM_VERTICES);
+    localparam int MAX_CYCLES   = NUM_VERTICES *(2 * NUM_EDGES + 2 * NUM_VERTICES + 1) + 32;
 
-    logic clk;
+    logic clk = 1'b0;
+    always #5 clk = ~clk;
+
     logic rst_n;
     logic start;
-    logic [3:0] source;
-    logic [3:0] read_vertex;
-    logic [7:0] read_distance;
+    logic [VERTEX_W-1:0] source;
+    logic [VERTEX_W-1:0] read_vertex;
+    logic [DIST_W-1:0] read_distance;
     logic busy;
     logic done;
 
-    relaxation_engine_bram dut (
+    logic [DIST_W-1:0] expected [0:NUM_VERTICES*NUM_VERTICES-1];
+    int total_checks;
+
+    int test_sources [0:4] = '{
+        0, 360, 720, 1080, 1439
+    };
+
+    relaxation_engine_bram #(
+        .NUM_VERTICES(NUM_VERTICES),
+        .NUM_EDGES(NUM_EDGES),
+        .DIST_W(DIST_W),
+        .WEIGHT_W(WEIGHT_W)
+    ) dut (
         .clk(clk),
         .rst_n(rst_n),
         .start(start),
@@ -20,81 +40,69 @@ module tb_relaxation_engine_bram;
         .read_distance(read_distance),
         .busy(busy),
         .done(done)
-
     );
 
-    initial clk = 0;
-    always #5 clk = ~clk;
-
-    int distance [0:15] = '{
-        9, 11, 17, 15,
-        8,  7,  8, 13,
-        10,  5,  4,  6,
-        13,  4,  1,  0
-    };
-
-    int cycle_count = 0;
-
-    always @(posedge clk) begin
-        if (!rst_n)
-            cycle_count <= 0;
-        else if (start && !busy)
-            cycle_count <= 0;
-        else if (busy)
-            cycle_count <= cycle_count + 1;
+    initial begin
+        $readmemh("graph1440_expected.mem", expected);
     end
+
+    task automatic run_case(input int s);
+        int cycles;
+        int index;
+        begin
+            @(negedge clk);
+            source = VERTEX_W'(s);
+            start  = 1'b1;
+            @(negedge clk);
+            start  = 1'b0;
+
+            cycles = 0;
+            while (!done && cycles < MAX_CYCLES) begin
+                @(posedge clk);
+                #1;
+                cycles++;
+            end
+            if (!done)
+                $fatal(1, "Timeout for source %0d after %0d cycles", s, cycles);
+            if (busy)
+                $fatal(1, "busy still high when done asserted for source %0d", s);
+
+            for (int v = 0; v < NUM_VERTICES; v++) begin
+                @(negedge clk);
+                read_vertex = VERTEX_W'(v);
+                @(posedge clk);
+                #1;
+                index = s * NUM_VERTICES + v;
+                if (read_distance !== expected[index])
+                    $fatal(1,
+                        "Mismatch: source=%0d vertex=%0d expected=%0d actual=%0d",
+                        s, v, expected[index], read_distance);
+                total_checks++;
+            end
+            $display("PASS source=%0d, checked %0d destinations, execution wait=%0d cycles",
+                     s, NUM_VERTICES, cycles);
+        end
+    endtask
 
     initial begin
-        rst_n = 0;
-        start = 0;
-        source = 4'd15;
-        read_vertex = 4'd0;
+        rst_n = 1'b0;
+        start = 1'b0;
+        source = '0;
+        read_vertex = '0;
+        total_checks = 0;
 
-        #20;
-        rst_n = 1;
+        repeat (4) @(negedge clk);
+        rst_n = 1'b1;
 
-        #10;
-        source = 4'd15; // Set source vertex to 15
-        start = 1; // Start the relaxation process
-        #10;
-        start = 0; // Deassert start
-
-        fork : completion_wait
-            begin
-                wait(done);
-            end
-
-            begin
-                repeat (2000) @(posedge clk);
-                $fatal(1, "Timeout: Engine did not finish!");
-            end
-        join_any
-
-        disable completion_wait;
-
-        #1;
-        $display("Execution cycles: %0d", cycle_count);
-
-        for (int i = 0; i < 16; i++) begin
-            @(negedge clk);
-            read_vertex = i;
-
-            @(posedge clk);
-            #1;
-
-            if (read_distance !== distance[i]) begin
-                $fatal(1,
-                    "Vertex %0d: Expected %0d, got %0d",
-                    i, distance[i], read_distance);
-            end
-            else begin
-                $display(
-                    "Vertex %0d: Correct distance %0d",
-                    i, read_distance);
-            end
+        foreach (test_sources[i]) begin
+            run_case(test_sources[i]);
         end
 
+        $display(
+            "PASS: %0d/%0d distances matched for 5 sources (no reset between runs)",
+            total_checks,
+            5 * NUM_VERTICES
+        );
         $finish;
     end
-
 endmodule
