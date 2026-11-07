@@ -1,4 +1,3 @@
-
 module relaxation_engine_bram #(
     parameter int NUM_VERTICES = 1440,
     parameter int NUM_EDGES    = 15232,
@@ -46,10 +45,22 @@ bram #(
     .write_data(next_write_data)
 );
 
+rom #(
+    .DEPTH(NUM_EDGES),
+    .DATA_W(EDGE_DATA_W),
+    .ADDR_W(EDGE_W)
+) edge_rom (
+    .clk(clk),
+    .read_addr(EdgeIndex),
+    .read_data(edge_data)
+);
+
+
 typedef enum logic [3:0] {
     IDLE,
     INIT,
-    RELAX_READ,
+    RELAX_READ_ROM,
+    RELAX_READ_BRAM,
     RELAX_UPDATE,
     CHECK,
     COMMIT_READ,
@@ -75,9 +86,6 @@ logic should_update; // Flag to indicate if distance should be updated
 
 logic [VERTEX_W-1:0] source_reg;
 
-logic [EDGE_DATA_W-1:0] edge_rom [0:NUM_EDGES-1]; // ROM for storing graph edges 
-// (960 edges, each with 16 bits: 8 bits for source, 8 bits for destination, 4 bits for weight)
-
 logic [EDGE_W-1:0] EdgeIndex; // Index for iterating through edges
 
 logic [EDGE_DATA_W-1:0] edge_data;
@@ -87,7 +95,6 @@ logic [WEIGHT_W-1:0] edge_weight;
 
 assign done = (state == DONE);
 assign busy = (state != IDLE && state != DONE);
-assign edge_data = edge_rom[EdgeIndex];
 assign edge_source = edge_data[EDGE_DATA_W-1:EDGE_DATA_W-VERTEX_W];
 assign edge_destination = edge_data[EDGE_DATA_W-VERTEX_W-1:EDGE_DATA_W-2*VERTEX_W];
 assign edge_weight = edge_data[WEIGHT_W-1:0];
@@ -96,10 +103,6 @@ assign candidate_dist = current_read_data + edge_weight; // Calculate candidate 
 assign should_update = ((state == RELAX_UPDATE) && (current_read_data != '1) && (candidate_dist < next_read_data)); // Check if candidate distance is better
 
 assign read_distance = current_read_data; // Output the distance for the requested vertex
-
-initial begin
-    $readmemh("graph1440.mem", edge_rom);
-end
 
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -169,7 +172,7 @@ always_comb begin
         end
         INIT: begin
             if (InitIndex == NUM_VERTICES - 1) begin
-                next_state = RELAX_READ; // All vertices initialized
+                next_state = RELAX_READ_ROM; // All vertices initialized
             end else begin
                 next_state = INIT; // Still initializing
             end
@@ -188,7 +191,10 @@ always_comb begin
                 next_write_data = '1; // Initialize other vertices to infinity
             end
         end
-        RELAX_READ: begin
+        RELAX_READ_ROM: begin
+            next_state = RELAX_READ_BRAM;
+        end
+        RELAX_READ_BRAM: begin
             current_read_addr = edge_source;
             next_read_addr = edge_destination;
             next_state = RELAX_UPDATE;
@@ -204,7 +210,7 @@ always_comb begin
                 next_state = CHECK;
             end
             else begin
-                next_state = RELAX_READ;
+                next_state = RELAX_READ_ROM; // Continue relaxing edges
             end
         end
         CHECK: begin
@@ -224,7 +230,7 @@ always_comb begin
             current_write_addr = CommitIndex; // Set write address to current CommitIndex
             current_write_data = next_read_data; // Write the updated distance to BRAM
             if (CommitIndex == NUM_VERTICES - 1) begin
-                next_state = RELAX_READ; // All vertices committed, go back to relaxation
+                next_state = RELAX_READ_ROM; // All vertices committed, go back to relaxation
             end else begin
                 next_state = COMMIT_READ; // Continue committing
             end
