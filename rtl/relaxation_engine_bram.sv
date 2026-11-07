@@ -51,7 +51,7 @@ rom #(
     .ADDR_W(EDGE_W)
 ) edge_rom (
     .clk(clk),
-    .read_addr(EdgeIndex),
+    .read_addr(rom_addr),
     .read_data(edge_data)
 );
 
@@ -86,7 +86,8 @@ logic should_update; // Flag to indicate if distance should be updated
 
 logic [VERTEX_W-1:0] source_reg;
 
-logic [EDGE_W-1:0] EdgeIndex; // Index for iterating through edges
+logic [EDGE_W-1:0] edge_index; // Index for iterating through edges
+logic [EDGE_W-1:0] rom_addr; // Output from the ROM for the current edge
 
 logic [EDGE_DATA_W-1:0] edge_data;
 logic [VERTEX_W-1:0] edge_source;
@@ -104,13 +105,15 @@ assign should_update = ((state == RELAX_UPDATE) && (current_read_data != '1) && 
 
 assign read_distance = current_read_data; // Output the distance for the requested vertex
 
+assign rom_addr = (state == RELAX_UPDATE && edge_index < NUM_EDGES -1) ? edge_index + 1'b1 : edge_index; // ROM address is the current edge index
+
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         state <= IDLE;
         CommitIndex <= '0;
         InitIndex <= '0;
         source_reg <= '0;
-        EdgeIndex <= '0;
+        edge_index <= '0;
         DistChanged <= 1'd0;
     end else begin
         state <= next_state;
@@ -118,7 +121,7 @@ always_ff @(posedge clk or negedge rst_n) begin
             source_reg <= source; // Capture the source vertex on start
             CommitIndex <= 0; // Reset CommitIndex for new operation
             InitIndex <= '0; // Reset InitIndex for new operation
-            EdgeIndex <= '0; // Reset edge index for new operation
+            edge_index <= '0; // Reset edge index for new operation
             DistChanged <= 1'd0; // Reset distance changed flag
         end
 
@@ -131,11 +134,11 @@ always_ff @(posedge clk or negedge rst_n) begin
                 DistChanged <= 1'd1;
             end
 
-            if (EdgeIndex == NUM_EDGES - 1) begin
-                EdgeIndex <= '0;
+            if (edge_index == NUM_EDGES - 1) begin
+                edge_index <= '0;
             end
             else begin
-                EdgeIndex <= EdgeIndex + 1'b1;
+                edge_index <= edge_index + 1'b1;
             end
         end
         if (state == COMMIT_WRITE) begin
@@ -206,11 +209,11 @@ always_comb begin
                 next_write_data = candidate_dist[DIST_W-1:0];
             end
 
-            if (EdgeIndex == NUM_EDGES - 1) begin
+            if (edge_index == NUM_EDGES - 1) begin
                 next_state = CHECK;
             end
             else begin
-                next_state = RELAX_READ_ROM; // Continue relaxing edges
+                next_state = RELAX_READ_BRAM; // Continue relaxing edges
             end
         end
         CHECK: begin
