@@ -18,44 +18,6 @@ module relaxation_engine_bram #(
     output logic done
 );
 
-
-bram #(
-    .DEPTH(NUM_VERTICES),
-    .DATA_W(DIST_W),
-    .ADDR_W(VERTEX_W)
-) current_memory (
-    .clk(clk),
-    .read_addr(current_read_addr),
-    .read_data(current_read_data),
-    .write_enable(current_write_enable),
-    .write_addr(current_write_addr),
-    .write_data(current_write_data)
-);
-
-bram #(
-    .DEPTH(NUM_VERTICES),
-    .DATA_W(DIST_W),
-    .ADDR_W(VERTEX_W)
-) next_memory (
-    .clk(clk),
-    .read_addr(next_read_addr),
-    .read_data(next_read_data),
-    .write_enable(next_write_enable),
-    .write_addr(next_write_addr),
-    .write_data(next_write_data)
-);
-
-rom #(
-    .DEPTH(NUM_EDGES),
-    .DATA_W(EDGE_DATA_W),
-    .ADDR_W(EDGE_W)
-) edge_rom (
-    .clk(clk),
-    .read_addr(rom_addr),
-    .read_data(edge_data)
-);
-
-
 typedef enum logic [3:0] {
     IDLE,
     INIT,
@@ -93,6 +55,42 @@ logic [EDGE_DATA_W-1:0] edge_data;
 logic [VERTEX_W-1:0] edge_source;
 logic [VERTEX_W-1:0] edge_destination;
 logic [WEIGHT_W-1:0] edge_weight;
+
+bram #(
+    .DEPTH(NUM_VERTICES),
+    .DATA_W(DIST_W),
+    .ADDR_W(VERTEX_W)
+) current_memory (
+    .clk(clk),
+    .read_addr(current_read_addr),
+    .read_data(current_read_data),
+    .write_enable(current_write_enable),
+    .write_addr(current_write_addr),
+    .write_data(current_write_data)
+);
+
+bram #(
+    .DEPTH(NUM_VERTICES),
+    .DATA_W(DIST_W),
+    .ADDR_W(VERTEX_W)
+) next_memory (
+    .clk(clk),
+    .read_addr(next_read_addr),
+    .read_data(next_read_data),
+    .write_enable(next_write_enable),
+    .write_addr(next_write_addr),
+    .write_data(next_write_data)
+);
+
+rom #(
+    .DEPTH(NUM_EDGES),
+    .DATA_W(EDGE_DATA_W),
+    .ADDR_W(EDGE_W)
+) edge_rom (
+    .clk(clk),
+    .read_addr(rom_addr),
+    .read_data(edge_data)
+);
 
 assign done = (state == DONE);
 assign busy = (state != IDLE && state != DONE);
