@@ -1,0 +1,166 @@
+module fifo_controller #(
+    parameter int NUM_FIFO = 4,
+    parameter int FIFO_BITS = $clog2(NUM_FIFO),
+    parameter int NUM_VERTICES = 1440,
+    parameter int VERTEX_BITS = $clog2(NUM_VERTICES),
+    parameter int DISTANCE_BITS = 32,
+    parameter int INVALID = {VERTEX_BITS{1'b1}}
+)(
+    input logic clk,
+    input logic rst_n,
+
+    input logic enq_valid,
+    input logic [FIFO_BITS-1:0] enq_fifo,
+    input logic [VERTEX_BITS-1:0] enq_vertex,
+    input logic [DISTANCE_BITS-1:0] enq_distance,
+
+    input logic deq_valid,
+    input logic [FIFO_BITS-1:0] deq_fifo,
+
+    output logic busy,
+    output logic done,
+
+    output logic [NUM_FIFO-1:0] head_valid,
+    output logic [NUM_FIFO*VERTEX_BITS-1:0] head_vertex,
+    output logic [NUM_FIFO*DISTANCE_BITS-1:0] head_distance
+);
+
+typedef enum logic [2:0] {
+    IDLE,
+    ENQUEUE,
+    DEQUEUE_START,
+    DEQUEUE_UPDATE,
+    DONE
+} state_t;
+
+state_t current_state, next_state;
+
+logic [FIFO_BITS-1:0] pending_fifo;
+logic [VERTEX_BITS-1:0] pending_vertex;
+logic [DISTANCE_BITS-1:0] pending_distance;
+
+assign busy = (current_state != IDLE);
+assign done = (current_state == DONE);
+
+typedef struct packed {
+    logic valid;
+    logic [DISTANCE_BITS-1:0] head_distance;
+    logic [VERTEX_BITS-1:0] head_vertex;
+    logic [VERTEX_BITS-1:0] tail_vertex;
+} fifo_t;
+
+typedef struct packed {
+    logic [DISTANCE_BITS-1:0] memory_distance;
+    logic [VERTEX_BITS-1:0] memory_vertex;
+} memory_t;
+
+fifo_t fifos [NUM_FIFO];
+memory_t next_mem [NUM_VERTICES]; 
+memory_t temp_next_mem;
+memory_t temp_pending_mem;
+
+assign temp_pending_mem.memory_vertex = pending_vertex;
+assign temp_pending_mem.memory_distance = pending_distance;
+
+generate
+    for (genvar i = 0; i < NUM_FIFO; i++) begin : fifo_gen
+        assign head_valid[i] = fifos[i].valid;
+        assign head_distance[i*DISTANCE_BITS +: DISTANCE_BITS] = fifos[i].head_distance;
+        assign head_vertex[i*VERTEX_BITS +: VERTEX_BITS] = fifos[i].head_vertex;
+    end
+endgenerate
+
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        current_state <= IDLE;
+        for (int i = 0; i < NUM_FIFO; i++) begin
+            fifos[i].valid <= 1'b0;
+            fifos[i].tail_vertex <= INVALID;
+            fifos[i].head_vertex <= INVALID;
+            fifos[i].head_distance <= '0;
+        end
+    end else begin
+        current_state <= next_state;
+
+        if (current_state == IDLE) begin
+            if (enq_valid) begin
+                pending_fifo     <= enq_fifo;
+                pending_vertex   <= enq_vertex;
+                pending_distance <= enq_distance;
+            end
+            else if (deq_valid) begin
+                pending_fifo     <= deq_fifo;
+            end
+        end
+
+        if (current_state == ENQUEUE) begin
+            if (fifos[pending_fifo].valid == 1'b0) begin // If the FIFO is not valid, we can initialize it with the new vertex and distance
+                fifos[pending_fifo].valid <= 1'b1;
+                fifos[pending_fifo].tail_vertex <= pending_vertex;
+                fifos[pending_fifo].head_vertex <= pending_vertex;
+                fifos[pending_fifo].head_distance <= pending_distance;
+            end
+            else begin // If the FIFO is already valid, we can update the tail vertex and head distance if needed
+                fifos[pending_fifo].tail_vertex <= pending_vertex;
+                next_mem[fifos[pending_fifo].tail_vertex] <= temp_pending_mem; // Store the next vertex and distance for the current tail vertex
+            end
+        end
+
+        if (current_state == DEQUEUE_START) begin
+            if (fifos[pending_fifo].valid != 1'b0) begin
+                if (fifos[pending_fifo].head_vertex == fifos[pending_fifo].tail_vertex) begin // FIFO has one vertex, so after dequeue it will be empty
+                    fifos[pending_fifo].valid <= 1'b0; // Mark the FIFO as invalid
+                    fifos[pending_fifo].head_vertex <= INVALID; 
+                    fifos[pending_fifo].tail_vertex <= INVALID; 
+                end else begin
+                    temp_next_mem<= next_mem[fifos[pending_fifo].head_vertex]; // Store the next vertex and distance for the current head vertex
+                end
+            end
+        end
+
+        if (current_state == DEQUEUE_UPDATE) begin
+            if (fifos[pending_fifo].valid != 1'b0) begin
+                fifos[pending_fifo].head_vertex <= temp_next_mem.memory_vertex; // Update the head vertex to the new head
+                fifos[pending_fifo].head_distance <= temp_next_mem.memory_distance; // Update the head distance to the new head distance
+            end
+        end
+    end
+end
+
+
+always_comb begin
+    // Default assignments
+    next_state = current_state; // Default to current state
+    case (current_state)
+        IDLE: begin
+            if (enq_valid) begin
+                next_state = ENQUEUE;
+            end
+            else if (deq_valid) begin
+                next_state = DEQUEUE_START;
+            end
+            else begin
+                next_state = IDLE;
+            end
+        end
+        ENQUEUE: begin
+            next_state = DONE; // After enqueue, go back to IDLE
+        end
+        DEQUEUE_START: begin
+            if (fifos[pending_fifo].valid == 1'b0 || fifos[pending_fifo].head_vertex == fifos[pending_fifo].tail_vertex) begin
+                next_state = DONE; // If FIFO has one vertex, after dequeue it will be empty, so go to DONE
+            end
+            else begin
+                next_state = DEQUEUE_UPDATE; // If FIFO is not empty, go to UPDATE state
+            end
+        end
+        DEQUEUE_UPDATE: begin
+            next_state = DONE; // After updating, go back to IDLE
+        end
+        default: begin
+            next_state = IDLE; // Default case
+        end
+    endcase
+end
+
+endmodule
