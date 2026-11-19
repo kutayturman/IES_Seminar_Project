@@ -1,9 +1,9 @@
 module queue_system #(
     parameter int NUM_FIFO = 4,
-    parameter int FIFO_BITS = $clog2(NUM_FIFO),
     parameter int NUM_VERTICES = 1440,
-    parameter int VERTEX_BITS = $clog2(NUM_VERTICES),
-    parameter int DISTANCE_BITS = 32
+    parameter int DISTANCE_BITS = 32,
+    localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
+    localparam int FIFO_BITS = $clog2(NUM_FIFO)
 )(
     input logic clk,
     input logic rst_n,

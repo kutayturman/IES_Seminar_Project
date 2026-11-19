@@ -4,9 +4,11 @@ module dijkstra_core #(
     parameter string ADJ_FILE = "adjacency1440.mem",
     parameter string DEGREE_FILE = "degree1440.mem",
     parameter int DISTANCE_BITS = 32,
+    parameter int NUM_FIFO = 4,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int DEGREE_W = $clog2(MAX_DEGREE + 1),
     localparam int SLOT_BITS = $clog2(MAX_DEGREE),
+    localparam int FIFO_BITS = $clog2(NUM_FIFO),
     localparam int STATE_BITS = 1 + DISTANCE_BITS + VERTEX_BITS
 )(
     input logic clk,
@@ -16,14 +18,20 @@ module dijkstra_core #(
     output logic done
 );
 
-typedef enum logic [2:0] {
+typedef enum logic [3:0] {
     IDLE,
     CLEAR_STATE,
     SEED_SOURCE,
-    READ_DEGREE,
+    START_EXPANSION,
     READ_NEIGHBOR,
     VISIT_NEIGHBOR,
     CHECK_NEIGHBOR,
+    ACK_NEIGHBOR,
+    WAIT_NEIGHBOR_ENQUEUE,
+    ENQUEUE_SOURCE,
+    WAIT_SOURCE_ENQUEUE,
+    PICK_NEXT,
+    WAIT_DEQUEUE,
     DONE
 } state_t;
 
@@ -43,19 +51,35 @@ vertex_state_t vertex_read;
 
 logic [VERTEX_BITS-1:0] vertex_id;
 logic [VERTEX_BITS-1:0] clear_addr;
+logic [DISTANCE_BITS-1:0] current_distance;
 
-logic [SLOT_BITS-1:0] slot_counter;
 logic [VERTEX_BITS-1:0] neighbor_out;
 logic [VERTEX_BITS-1:0] neighbor_id;
 logic [DEGREE_W-1:0] degree_out;
-logic last_slot;
+
+logic enq_valid;
+logic [FIFO_BITS-1:0] enq_fifo;
+logic [VERTEX_BITS-1:0] enq_vertex;
+logic [DISTANCE_BITS-1:0] enq_distance;
+logic deq_valid;
+logic [FIFO_BITS-1:0] deq_fifo;
+logic queue_busy;
+logic queue_done;
+logic [FIFO_BITS-1:0] selected_fifo;
+logic [VERTEX_BITS-1:0] vertex_out;
+logic [DISTANCE_BITS-1:0] distance_out;
+logic valid_out;
+
+logic expand_start, expand_busy, expand_done;
+logic neighbor_valid, neighbor_ready;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, {DISTANCE_BITS{1'b1}}, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
 
 assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_STATE;
 assign done = (current_state == DONE);
-assign last_slot = (slot_counter == degree_out - 1'b1);
+assign expand_start = (current_state == START_EXPANSION) && !expand_busy;
+assign neighbor_ready = (current_state == ACK_NEIGHBOR);
 
 vertex_state #(
     .NUM_VERTICES(NUM_VERTICES),
@@ -68,17 +92,47 @@ vertex_state #(
     .vertex_write(vertex_write),
     .vertex_read(vertex_read)
 );
-adjacency_degree_rom #(
-    .NUM_VERTICES(NUM_VERTICES),  
+
+queue_system #(
+    .NUM_FIFO(NUM_FIFO),
+    .NUM_VERTICES(NUM_VERTICES),
+    .DISTANCE_BITS(DISTANCE_BITS)
+) queue(
+    .clk(clk),
+    .rst_n(rst_n),
+
+    .enq_valid(enq_valid),
+    .enq_fifo(enq_fifo),
+    .enq_vertex(enq_vertex),
+    .enq_distance(enq_distance),
+
+    .deq_valid(deq_valid),
+    .deq_fifo(selected_fifo),
+
+    .busy(queue_busy),
+    .done(queue_done),
+
+    .selected_fifo(selected_fifo),
+    .vertex_out(vertex_out),
+    .distance_out(distance_out),
+    .valid_out(valid_out)
+);
+
+neighbor_expander #(
+    .NUM_VERTICES(NUM_VERTICES),
     .MAX_DEGREE(MAX_DEGREE),
     .ADJ_FILE(ADJ_FILE),
     .DEGREE_FILE(DEGREE_FILE)
-) adj_deg_rom(
+) expander (
     .clk(clk),
+    .rst_n(rst_n),
+    .start(expand_start),
     .vertex_in(vertex_id),
-    .slot_in(slot_counter),
-    .neighbor_out(neighbor_out),
-    .degree_out(degree_out)
+    .neighbor_ready(neighbor_ready),
+    .neighbor_valid(neighbor_valid),
+    .busy(expand_busy),
+    .done(expand_done),
+    .neighbor_out(neighbor_out)
 );
 
 always_ff @(posedge clk or negedge rst_n) begin
@@ -86,12 +140,10 @@ always_ff @(posedge clk or negedge rst_n) begin
         current_state <= IDLE;
         vertex_id <= '0;
         clear_addr <= '0;
-        slot_counter <= '0;
     end else begin
         current_state <= next_state;
         if (current_state == IDLE && start) begin
             clear_addr <= '0;
-            slot_counter <= '0;
             vertex_id <= source_vertex;
         end 
         else if (current_state == CLEAR_STATE) begin
@@ -103,20 +155,23 @@ always_ff @(posedge clk or negedge rst_n) begin
         else if (current_state == VISIT_NEIGHBOR) begin
             neighbor_id <= neighbor_out;
         end
-        else if (current_state == CHECK_NEIGHBOR) begin
-            if (last_slot)
-                slot_counter <= '0;
-            else 
-                slot_counter <= slot_counter + 1;
+        else if (current_state == PICK_NEXT && deq_valid) begin
+            vertex_id        <= vertex_out;
+            current_distance <= distance_out;
         end
     end
 end
 
 always_comb begin
-    next_state   = current_state;
-    write_addr   = clear_addr;
+    next_state = current_state;
+    write_addr = clear_addr;
     vertex_write = vertex_init;
-    write_en     = 1'b0;
+    write_en = 1'b0;
+    enq_valid = 1'b0; 
+    deq_valid = 1'b0;
+    enq_fifo = '0;
+    enq_vertex = '0;
+    enq_distance = '1;
 
     case (current_state)
 
@@ -142,18 +197,19 @@ always_comb begin
             write_addr   = vertex_id;
             vertex_write = vertex_seed;
 
-            next_state = READ_DEGREE;
+            next_state = ENQUEUE_SOURCE;
         end
 
-        READ_DEGREE: begin
-            if (degree_out == 0)
-                next_state = DONE;
-            else
+        START_EXPANSION: begin
+            if (expand_start)
                 next_state = READ_NEIGHBOR;
         end
 
         READ_NEIGHBOR: begin
-            next_state = VISIT_NEIGHBOR;
+            if(expand_done)
+                next_state = PICK_NEXT;
+            else if(neighbor_valid)
+                next_state = VISIT_NEIGHBOR;
         end
 
         VISIT_NEIGHBOR: begin
@@ -162,20 +218,67 @@ always_comb begin
 
         CHECK_NEIGHBOR: begin
             if (!vertex_read.discovered) begin
-                write_en = 1'b1;
-                write_addr = neighbor_id;
+                if (!queue_busy) begin
+                    write_en = 1'b1;
+                    write_addr = neighbor_id;
 
-                vertex_write = '{
-                    discovered: 1'b1,
-                    distance: DISTANCE_BITS'(1),
-                    parent: vertex_id
-                };
+                    vertex_write = '{
+                        discovered: 1'b1,
+                        distance: current_distance + 1,
+                        parent: vertex_id
+                    };
+                    enq_valid = 1'b1;
+                    enq_vertex   = neighbor_id;
+                    enq_distance = vertex_write.distance;
+
+                    next_state = WAIT_NEIGHBOR_ENQUEUE;
+                end
+                else
+                    next_state = CHECK_NEIGHBOR;  
             end
+            else begin
+                next_state = ACK_NEIGHBOR;  
+            end
+        end
 
-            if (last_slot)
-                next_state = DONE;
-            else
-                next_state = READ_NEIGHBOR;
+        WAIT_NEIGHBOR_ENQUEUE: begin
+            if (queue_done) begin
+                next_state = ACK_NEIGHBOR;
+            end
+        end
+
+        ACK_NEIGHBOR: begin
+            next_state = READ_NEIGHBOR;
+        end
+
+        ENQUEUE_SOURCE: begin
+            if (queue_busy == 0) begin
+                enq_valid = 1'b1;
+                enq_vertex   = vertex_id;
+                enq_distance = '0;
+                next_state = WAIT_SOURCE_ENQUEUE;
+            end
+        end
+
+        WAIT_SOURCE_ENQUEUE: begin
+            if (queue_done)
+                next_state = PICK_NEXT;
+        end
+
+        PICK_NEXT: begin
+            if(!queue_busy) begin
+                if(valid_out) begin
+                    deq_valid = 1'b1;
+                    next_state = WAIT_DEQUEUE;
+                end
+                else
+                    next_state = DONE;
+            end
+        end
+
+        WAIT_DEQUEUE: begin
+            if(queue_done)
+                next_state = START_EXPANSION;
         end
 
         DONE: begin
