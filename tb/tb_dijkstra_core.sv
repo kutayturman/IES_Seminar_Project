@@ -17,7 +17,8 @@ module tb_dijkstra_core;
         vertex_id_t parent;
     } vertex_state_t;
 
-    localparam vertex_id_t SOURCE_VERTEX = 2;
+    localparam vertex_id_t FIRST_SEED  = 1438;
+    localparam vertex_id_t SECOND_SEED = 1439;
     localparam vertex_id_t NO_PARENT = '1;
     localparam distance_t INFINITE_DISTANCE = '1;
 
@@ -42,7 +43,8 @@ module tb_dijkstra_core;
         .clk(clk),
         .rst_n(rst_n),
         .start(start),
-        .source_vertex(SOURCE_VERTEX),
+        .first_source_vertex(FIRST_SEED),
+        .second_source_vertex(SECOND_SEED),
         .done(done)
     );
 
@@ -61,9 +63,11 @@ module tb_dijkstra_core;
         end
 
         head = 0;
-        tail = 1;
-        fifo[0] = int'(SOURCE_VERTEX);
-        expected_distance[SOURCE_VERTEX] = 0;
+        tail = 2;
+        fifo[0] = int'(FIRST_SEED);
+        fifo[1] = int'(SECOND_SEED);
+        expected_distance[FIRST_SEED] = 0;
+        expected_distance[SECOND_SEED] = 0;
 
         while (head < tail) begin
             vertex = fifo[head];
@@ -104,10 +108,11 @@ module tb_dijkstra_core;
                     $fatal(1, "Vertex %0d distance: expected %0d, got %0d",
                            v, expected_distance[v], actual.distance);
 
-                if (v == int'(SOURCE_VERTEX)) begin
+                if (v == int'(FIRST_SEED) || v == int'(SECOND_SEED)) begin
                     if (actual.parent !== NO_PARENT)
-                        $fatal(1, "Source %0d should have no parent, got %h", v, actual.parent);
-                end else begin
+                        $fatal(1, "Seed %0d should have no parent, got %h", v, actual.parent);
+                end 
+                else begin
                     parent = int'(actual.parent);
                     // Any parent one hop closer along a real edge is valid.
                     if ($isunknown(actual.parent) || parent >= NUM_VERTICES)
@@ -136,8 +141,8 @@ module tb_dijkstra_core;
         wait (done === 1'b1);
         @(negedge clk);
         check_results();
-        $display("PASS: checked distances, discovery, and parents for all %0d vertices from source %0d",
-                 NUM_VERTICES, SOURCE_VERTEX);
+        $display("PASS: checked distances, discovery, and parents for all %0d vertices from sources %0d and %0d",
+                NUM_VERTICES, FIRST_SEED, SECOND_SEED);
         $finish;
     end
 

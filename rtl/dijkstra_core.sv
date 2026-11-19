@@ -14,7 +14,8 @@ module dijkstra_core #(
     input logic clk,
     input logic rst_n,
     input logic start,
-    input logic [VERTEX_BITS-1:0] source_vertex,
+    input logic [VERTEX_BITS-1:0] first_source_vertex,
+    input logic [VERTEX_BITS-1:0] second_source_vertex,
     output logic done
 );
 
@@ -50,6 +51,7 @@ vertex_state_t vertex_write;
 vertex_state_t vertex_read;
 
 logic [VERTEX_BITS-1:0] vertex_id;
+logic [VERTEX_BITS-1:0] vertex_id2;
 logic [VERTEX_BITS-1:0] clear_addr;
 logic [DISTANCE_BITS-1:0] current_distance;
 
@@ -72,6 +74,7 @@ logic valid_out;
 
 logic expand_start, expand_busy, expand_done;
 logic neighbor_valid, neighbor_ready;
+logic seeds_initialized;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, {DISTANCE_BITS{1'b1}}, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
@@ -139,12 +142,16 @@ always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         current_state <= IDLE;
         vertex_id <= '0;
+        vertex_id2 <= '0;
         clear_addr <= '0;
+        seeds_initialized <= 1'b0;
     end else begin
         current_state <= next_state;
         if (current_state == IDLE && start) begin
             clear_addr <= '0;
-            vertex_id <= source_vertex;
+            vertex_id <= first_source_vertex;
+            vertex_id2 <= second_source_vertex;
+            seeds_initialized <= 1'b0;
         end 
         else if (current_state == CLEAR_STATE) begin
             if (clear_addr == NUM_VERTICES - 1)
@@ -154,6 +161,16 @@ always_ff @(posedge clk or negedge rst_n) begin
         end
         else if (current_state == VISIT_NEIGHBOR) begin
             neighbor_id <= neighbor_out;
+        end
+        else if (current_state == WAIT_SOURCE_ENQUEUE) begin
+            if (queue_done) begin
+                if (!seeds_initialized) begin
+                    vertex_id <= vertex_id2;
+                    seeds_initialized <= 1'b1;
+                end
+                else
+                    seeds_initialized <= 1'b0;
+            end
         end
         else if (current_state == PICK_NEXT && deq_valid) begin
             vertex_id        <= vertex_out;
@@ -261,8 +278,14 @@ always_comb begin
         end
 
         WAIT_SOURCE_ENQUEUE: begin
-            if (queue_done)
-                next_state = PICK_NEXT;
+            if (queue_done) begin
+                if (seeds_initialized) begin
+                    next_state = PICK_NEXT;
+                end
+                else begin
+                    next_state = SEED_SOURCE;
+                end
+            end
         end
 
         PICK_NEXT: begin
