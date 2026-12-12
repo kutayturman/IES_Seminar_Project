@@ -16,6 +16,9 @@ module dijkstra_core #(
     input logic start,
     input logic [VERTEX_BITS-1:0] first_source_vertex,
     input logic [VERTEX_BITS-1:0] second_source_vertex,
+    input logic weight_write_en,
+    input logic [VERTEX_BITS-1:0] weight_write_addr,
+    input logic [DISTANCE_BITS-1:0] weight_write_data,
     output logic done
 );
 
@@ -72,6 +75,8 @@ logic [VERTEX_BITS-1:0] vertex_out;
 logic [DISTANCE_BITS-1:0] distance_out;
 logic valid_out;
 
+logic [DISTANCE_BITS-1:0] current_weight;
+
 logic expand_start, expand_busy, expand_done;
 logic neighbor_valid, neighbor_ready;
 logic seeds_initialized;
@@ -94,6 +99,18 @@ vertex_state #(
     .read_addr(neighbor_out),
     .vertex_write(vertex_write),
     .vertex_read(vertex_read)
+);
+
+vertex_weight_ram #(
+    .NUM_VERTICES(NUM_VERTICES),
+    .WEIGHT_BITS(DISTANCE_BITS)
+) weight_ram (
+    .clk(clk),
+    .write_en(weight_write_en),
+    .write_addr(weight_write_addr),
+    .read_addr(neighbor_out),
+    .weight_write(weight_write_data),
+    .weight_read(current_weight)
 );
 
 queue_system #(
@@ -241,10 +258,11 @@ always_comb begin
 
                     vertex_write = '{
                         discovered: 1'b1,
-                        distance: current_distance + 1,
+                        distance: current_distance + current_weight,
                         parent: vertex_id
                     };
                     enq_valid = 1'b1;
+                    enq_fifo = current_weight[FIFO_BITS-1:0];
                     enq_vertex   = neighbor_id;
                     enq_distance = vertex_write.distance;
 
