@@ -4,6 +4,8 @@ module dijkstra_core #(
     parameter string ADJ_FILE = "adjacency1440.mem",
     parameter string DEGREE_FILE = "degree1440.mem",
     parameter int DISTANCE_BITS = 32,
+    parameter int WEIGHT_VALUE_BITS = 32,
+    parameter int WEIGHT_ID_BITS = 2,
     parameter int NUM_FIFO = 4,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int DEGREE_W = $clog2(MAX_DEGREE + 1),
@@ -18,7 +20,8 @@ module dijkstra_core #(
     input logic [VERTEX_BITS-1:0] second_source_vertex,
     input logic weight_write_en,
     input logic [VERTEX_BITS-1:0] weight_write_addr,
-    input logic [DISTANCE_BITS-1:0] weight_write_data,
+    input logic [WEIGHT_VALUE_BITS-1:0] weight_write_value,
+    input logic [WEIGHT_ID_BITS-1:0] weight_write_id,
     output logic done
 );
 
@@ -75,7 +78,8 @@ logic [VERTEX_BITS-1:0] vertex_out;
 logic [DISTANCE_BITS-1:0] distance_out;
 logic valid_out;
 
-logic [DISTANCE_BITS-1:0] current_weight;
+logic [WEIGHT_VALUE_BITS-1:0] current_weight_value;
+logic [WEIGHT_ID_BITS-1:0] current_weight_id;
 
 logic expand_start, expand_busy, expand_done;
 logic neighbor_valid, neighbor_ready;
@@ -103,14 +107,17 @@ vertex_state #(
 
 vertex_weight_ram #(
     .NUM_VERTICES(NUM_VERTICES),
-    .WEIGHT_BITS(DISTANCE_BITS)
+    .WEIGHT_VALUE_BITS(WEIGHT_VALUE_BITS),
+    .WEIGHT_ID_BITS(WEIGHT_ID_BITS)
 ) weight_ram (
     .clk(clk),
     .write_en(weight_write_en),
     .write_addr(weight_write_addr),
     .read_addr(neighbor_out),
-    .weight_write(weight_write_data),
-    .weight_read(current_weight)
+    .weight_write_value(weight_write_value),
+    .weight_write_id(weight_write_id),
+    .weight_read_id(current_weight_id),
+    .weight_read_value(current_weight_value)
 );
 
 queue_system #(
@@ -258,11 +265,11 @@ always_comb begin
 
                     vertex_write = '{
                         discovered: 1'b1,
-                        distance: current_distance + current_weight,
+                        distance: current_distance + current_weight_value,
                         parent: vertex_id
                     };
                     enq_valid = 1'b1;
-                    enq_fifo = current_weight[FIFO_BITS-1:0];
+                    enq_fifo = current_weight_id;
                     enq_vertex   = neighbor_id;
                     enq_distance = vertex_write.distance;
 

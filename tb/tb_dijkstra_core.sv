@@ -4,6 +4,8 @@ module tb_dijkstra_core;
     localparam int NUM_VERTICES = 1440;
     localparam int MAX_DEGREE = 11;
     localparam int DISTANCE_BITS = 32;
+    localparam int WEIGHT_VALUE_BITS = 32;
+    localparam int WEIGHT_ID_BITS = 2;
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES);
     localparam int DEGREE_BITS = $clog2(MAX_DEGREE + 1);
     localparam string ADJ_FILE = "adjacency1440.mem";
@@ -26,10 +28,15 @@ module tb_dijkstra_core;
     logic rst_n = 1'b0;
     logic start = 1'b0;
     logic done;
+    logic weight_write_en = 1'b0;
+    logic [VERTEX_BITS-1:0] weight_write_addr = '0;
+    logic [WEIGHT_VALUE_BITS-1:0] weight_write_value = '0;
+    logic [WEIGHT_ID_BITS-1:0] weight_write_id = '0;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
     int expected_distance [0:NUM_VERTICES - 1];
+    int vertex_weights [0:NUM_VERTICES - 1];
 
     always #5 clk = ~clk;
 
@@ -37,6 +44,8 @@ module tb_dijkstra_core;
         .NUM_VERTICES(NUM_VERTICES),
         .MAX_DEGREE(MAX_DEGREE),
         .DISTANCE_BITS(DISTANCE_BITS),
+        .WEIGHT_ID_BITS(WEIGHT_ID_BITS),
+        .WEIGHT_VALUE_BITS(WEIGHT_VALUE_BITS),
         .ADJ_FILE(ADJ_FILE),
         .DEGREE_FILE(DEGREE_FILE)
     ) dut (
@@ -45,39 +54,65 @@ module tb_dijkstra_core;
         .start(start),
         .first_source_vertex(FIRST_SEED),
         .second_source_vertex(SECOND_SEED),
+
+        .weight_write_en(weight_write_en),
+        .weight_write_addr(weight_write_addr),
+        .weight_write_value(weight_write_value),
+        .weight_write_id(weight_write_id),
+
         .done(done)
     );
 
     task automatic build_reference();
-        int fifo [0:NUM_VERTICES - 1];
-        int head, tail;
-        int vertex, neighbor;
+        bit settled [0:NUM_VERTICES - 1];
+        int best_vertex;
+        int neighbor;
+        int candidate;
 
-        // Each vertex has MAX_DEGREE slots, but only "degree" entries are used.
         for (int v = 0; v < NUM_VERTICES; v++) begin
-            expected_distance[v] = -1;  // Unreachable until we find it.
-            for (int slot = 0; slot < int'(degree[v]); slot++) begin
-                vertex_id_t entry;
-                entry = adjacency[v * MAX_DEGREE + slot];
-            end
+            expected_distance[v] = -1;
+            settled[v] = 1'b0;
         end
 
-        head = 0;
-        tail = 2;
-        fifo[0] = int'(FIRST_SEED);
-        fifo[1] = int'(SECOND_SEED);
+        // Starting vertices have distance zero, regardless of their weight.
         expected_distance[FIRST_SEED] = 0;
         expected_distance[SECOND_SEED] = 0;
 
-        while (head < tail) begin
-            vertex = fifo[head];
-            head++;
-            for (int slot = 0; slot < int'(degree[vertex]); slot++) begin
-                neighbor = int'(adjacency[vertex * MAX_DEGREE + slot]);
-                if (expected_distance[neighbor] == -1) begin
-                    expected_distance[neighbor] = expected_distance[vertex] + 1;
-                    fifo[tail] = neighbor;
-                    tail++;
+        for (int step = 0; step < NUM_VERTICES; step++) begin
+            best_vertex = -1;
+
+            // Find the unsettled vertex with the smallest distance.
+            for (int v = 0; v < NUM_VERTICES; v++) begin
+                if (!settled[v] && expected_distance[v] >= 0) begin
+                    if (best_vertex == -1)
+                        best_vertex = v;
+                    else if (expected_distance[v] <
+                            expected_distance[best_vertex])
+                        best_vertex = v;
+                end
+            end
+
+            // No reachable vertices remain.
+            if (best_vertex == -1)
+                break;
+
+            settled[best_vertex] = 1'b1;
+
+            // Try reaching each neighbor through this vertex.
+            for (int slot = 0;
+                slot < int'(degree[best_vertex]);
+                slot++) begin
+
+                neighbor =
+                    int'(adjacency[best_vertex * MAX_DEGREE + slot]);
+
+                if (!settled[neighbor]) begin
+                    candidate = expected_distance[best_vertex]
+                                + vertex_weights[neighbor];
+
+                    if (expected_distance[neighbor] == -1 ||
+                        candidate < expected_distance[neighbor])
+                        expected_distance[neighbor] = candidate;
                 end
             end
         end
@@ -117,8 +152,8 @@ module tb_dijkstra_core;
                     // Any parent one hop closer along a real edge is valid.
                     if ($isunknown(actual.parent) || parent >= NUM_VERTICES)
                         $fatal(1, "Vertex %0d has an invalid parent ID: %h", v, actual.parent);
-                    if (!has_edge(parent, v) || expected_distance[parent] != expected_distance[v] - 1)
-                        $fatal(1, "Vertex %0d parent %0d is not on a shortest path", v, parent);
+                    if (!has_edge(parent, v) || expected_distance[parent] + vertex_weights[v] != expected_distance[v])
+                        $fatal(1, "Vertex %0d parent %0d is not on a weighted shortest path", v, parent);
                 end
             end
         end
@@ -129,20 +164,36 @@ module tb_dijkstra_core;
         $fopen(DEGREE_FILE, "r");
         $readmemh(ADJ_FILE, adjacency);
         $readmemh(DEGREE_FILE, degree);
-        build_reference();
+        // Vertex weights repeat: 1, 2, 3, 1, 2, 3, ...
+        for (int v = 0; v < NUM_VERTICES; v++)
+            vertex_weights[v] = 1 + 4 * (v % 3);
 
+        build_reference();
         repeat (2) @(negedge clk);
         rst_n = 1'b1;
+
+        // Load an entry cost of 1 and an ID for every vertex.
+        for (int v = 0; v < NUM_VERTICES; v++) begin
+            @(negedge clk);
+            weight_write_en   = 1'b1;
+            weight_write_addr = VERTEX_BITS'(v);
+            weight_write_value = distance_t'(vertex_weights[v]);
+            weight_write_id   = WEIGHT_ID_BITS'(1 + (v % 3));
+        end
+
+        // The last weight was written at the intermediate rising edge.
         @(negedge clk);
+        weight_write_en = 1'b0;
         start = 1'b1;
+
         @(negedge clk);
         start = 1'b0;
 
         wait (done === 1'b1);
         @(negedge clk);
         check_results();
-        $display("PASS: checked distances, discovery, and parents for all %0d vertices from sources %0d and %0d",
-                NUM_VERTICES, FIRST_SEED, SECOND_SEED);
+        $display( "PASS: mixed weights 1,5,9 checked distances, discovery, and parents for all %0d vertices from sources %0d and %0d",
+            NUM_VERTICES, FIRST_SEED, SECOND_SEED);
         $finish;
     end
 
