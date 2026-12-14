@@ -1,5 +1,6 @@
 module dijkstra_core #(
     parameter int NUM_VERTICES = 1440,
+    parameter int MAX_SEEDS = NUM_VERTICES,
     parameter int MAX_DEGREE = 11,
     parameter string ADJ_FILE = "adjacency1440.mem",
     parameter string DEGREE_FILE = "degree1440.mem",
@@ -9,23 +10,28 @@ module dijkstra_core #(
     parameter int NUM_FIFO = 4,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int FIFO_BITS = $clog2(NUM_FIFO),
+    localparam int SEED_BITS = $clog2(MAX_SEEDS),
+    localparam int SEED_COUNT_BITS = $clog2(MAX_SEEDS + 1),
     localparam int STATE_BITS = 1 + DISTANCE_BITS + VERTEX_BITS
 )(
     input logic clk,
     input logic rst_n,
     input logic start,
-    input logic [VERTEX_BITS-1:0] first_source_vertex,
-    input logic [VERTEX_BITS-1:0] second_source_vertex,
     input logic weight_write_en,
+    input logic seed_write_en,
     input logic [VERTEX_BITS-1:0] weight_write_addr,
     input logic [WEIGHT_VALUE_BITS-1:0] weight_write_value,
     input logic [WEIGHT_ID_BITS-1:0] weight_write_id,
+    input logic [SEED_COUNT_BITS-1:0] seed_count,
+    input logic [SEED_BITS-1:0] seed_write_addr,
+    input logic [VERTEX_BITS-1:0] seed_write_vertex,
     output logic done
 );
 
 typedef enum logic [3:0] {
     IDLE,
     CLEAR_STATE,
+    READ_SEED,
     SEED_SOURCE,
     START_EXPANSION,
     READ_NEIGHBOR,
@@ -57,7 +63,6 @@ vertex_state_t vertex_write;
 vertex_state_t vertex_read;
 
 logic [VERTEX_BITS-1:0] vertex_id;
-logic [VERTEX_BITS-1:0] vertex_id2;
 logic [VERTEX_BITS-1:0] clear_addr;
 logic [DISTANCE_BITS-1:0] current_distance;
 logic [DISTANCE_BITS:0] extended_distance;
@@ -82,7 +87,11 @@ logic [WEIGHT_ID_BITS-1:0] current_weight_id;
 
 logic expand_start, expand_busy, expand_done;
 logic neighbor_valid, neighbor_ready;
-logic seeds_initialized;
+
+logic [SEED_BITS-1:0] seed_read_addr;
+logic [VERTEX_BITS-1:0] seed_read_vertex;
+logic [SEED_COUNT_BITS-1:0] seed_index;
+logic [SEED_COUNT_BITS-1:0] seed_count_reg;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
@@ -91,6 +100,7 @@ assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_ST
 assign done = (current_state == DONE);
 assign expand_start = (current_state == START_EXPANSION) && !expand_busy;
 assign neighbor_ready = (current_state == ACK_NEIGHBOR);
+assign seed_read_addr = SEED_BITS'(seed_index);
 
 vertex_state #(
     .NUM_VERTICES(NUM_VERTICES),
@@ -119,6 +129,17 @@ vertex_weight_ram #(
     .weight_read_value(current_weight_value)
 );
 
+seed_ram #(
+    .NUM_VERTICES(NUM_VERTICES),
+    .MAX_SEEDS(MAX_SEEDS)
+) seed_ram (
+    .clk(clk),
+    .write_en(seed_write_en),
+    .write_addr(seed_write_addr),
+    .write_vertex(seed_write_vertex),
+    .read_addr(seed_read_addr),
+    .read_vertex(seed_read_vertex)
+);
 queue_system #(
     .NUM_FIFO(NUM_FIFO),
     .NUM_VERTICES(NUM_VERTICES),
@@ -165,16 +186,15 @@ always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         current_state <= IDLE;
         vertex_id <= '0;
-        vertex_id2 <= '0;
         clear_addr <= '0;
-        seeds_initialized <= 1'b0;
+        seed_index <= '0;
+        seed_count_reg <= '0;
     end else begin
         current_state <= next_state;
         if (current_state == IDLE && start) begin
             clear_addr <= '0;
-            vertex_id <= first_source_vertex;
-            vertex_id2 <= second_source_vertex;
-            seeds_initialized <= 1'b0;
+            seed_index <= '0;
+            seed_count_reg <= seed_count;
         end 
         else if (current_state == CLEAR_STATE) begin
             if (clear_addr == NUM_VERTICES - 1)
@@ -182,17 +202,17 @@ always_ff @(posedge clk or negedge rst_n) begin
             else
                 clear_addr <= clear_addr + 1;
         end
+        else if(current_state == SEED_SOURCE) begin
+            // Capture the seed here because the synchronous RAM
+            // output becomes valid after the READ_SEED clock edge.
+            vertex_id <= seed_read_vertex;
+        end
         else if (current_state == VISIT_NEIGHBOR) begin
             neighbor_id <= neighbor_out;
         end
         else if (current_state == WAIT_SOURCE_ENQUEUE) begin
-            if (queue_done) begin
-                if (!seeds_initialized) begin
-                    vertex_id <= vertex_id2;
-                    seeds_initialized <= 1'b1;
-                end
-                else
-                    seeds_initialized <= 1'b0;
+            if (queue_done && seed_index < seed_count_reg - 1) begin
+                seed_index <= seed_index + 1;
             end
         end
         else if (current_state == PICK_NEXT && deq_valid) begin
@@ -228,14 +248,18 @@ always_comb begin
         CLEAR_STATE: begin
             write_en = 1'b1;
             if (init_done)
-                next_state = SEED_SOURCE;
+                next_state = READ_SEED;
             else
                 next_state = CLEAR_STATE;
         end
 
+        READ_SEED: begin
+            next_state = SEED_SOURCE;
+        end
+
         SEED_SOURCE: begin
             write_en = 1'b1;
-            write_addr   = vertex_id;
+            write_addr = seed_read_vertex;
             vertex_write = vertex_seed;
 
             next_state = ENQUEUE_SOURCE;
@@ -310,11 +334,11 @@ always_comb begin
 
         WAIT_SOURCE_ENQUEUE: begin
             if (queue_done) begin
-                if (seeds_initialized) begin
+                if (seed_index == seed_count_reg - 1) begin
                     next_state = PICK_NEXT;
                 end
                 else begin
-                    next_state = SEED_SOURCE;
+                    next_state = READ_SEED;
                 end
             end
         end

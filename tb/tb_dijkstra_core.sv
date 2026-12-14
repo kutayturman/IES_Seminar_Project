@@ -8,6 +8,9 @@ module tb_dijkstra_core;
     localparam int WEIGHT_ID_BITS = 2;
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES);
     localparam int DEGREE_BITS = $clog2(MAX_DEGREE + 1);
+    localparam int MAX_SEEDS = NUM_VERTICES;
+    localparam int SEED_BITS = $clog2(MAX_SEEDS);
+    localparam int SEED_COUNT_BITS = $clog2(MAX_SEEDS + 1);
     localparam string ADJ_FILE = "adjacency1440.mem";
     localparam string DEGREE_FILE = "degree1440.mem";
 
@@ -19,8 +22,7 @@ module tb_dijkstra_core;
         vertex_id_t parent;
     } vertex_state_t;
 
-    localparam vertex_id_t FIRST_SEED  = 1438;
-    localparam vertex_id_t SECOND_SEED = 1439;
+    vertex_id_t seeds [0:MAX_SEEDS-1];
     localparam vertex_id_t NO_PARENT = '1;
     localparam distance_t INFINITE_DISTANCE = 64'h7FFFFFFFFFFFFFFF;
 
@@ -34,6 +36,10 @@ module tb_dijkstra_core;
     logic [VERTEX_BITS-1:0] weight_write_addr = '0;
     logic [WEIGHT_VALUE_BITS-1:0] weight_write_value = '0;
     logic [WEIGHT_ID_BITS-1:0] weight_write_id = '0;
+    logic seed_write_en = 1'b0;
+    logic [SEED_BITS-1:0] seed_write_addr = '0;
+    logic [VERTEX_BITS-1:0] seed_write_vertex = '0;
+    logic [SEED_COUNT_BITS-1:0] seed_count = 9;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
@@ -49,14 +55,16 @@ module tb_dijkstra_core;
         .WEIGHT_ID_BITS(WEIGHT_ID_BITS),
         .WEIGHT_VALUE_BITS(WEIGHT_VALUE_BITS),
         .ADJ_FILE(ADJ_FILE),
+        .MAX_SEEDS(MAX_SEEDS),
         .DEGREE_FILE(DEGREE_FILE)
     ) dut (
         .clk(clk),
         .rst_n(rst_n),
         .start(start),
-        .first_source_vertex(FIRST_SEED),
-        .second_source_vertex(SECOND_SEED),
-
+        .seed_write_en(seed_write_en),
+        .seed_count(seed_count),
+        .seed_write_addr(seed_write_addr),
+        .seed_write_vertex(seed_write_vertex),
         .weight_write_en(weight_write_en),
         .weight_write_addr(weight_write_addr),
         .weight_write_value(weight_write_value),
@@ -65,6 +73,15 @@ module tb_dijkstra_core;
         .done(done)
     );
 
+    function automatic bit is_seed(input int vertex);
+        for(int s = 0; s < seed_count; s++) begin
+            if(seeds[s] == vertex)
+            return 1;
+        end
+
+        return 0;
+    endfunction;
+    
     task automatic build_reference();
         bit settled [0:NUM_VERTICES - 1];
         int best_vertex;
@@ -77,8 +94,9 @@ module tb_dijkstra_core;
         end
 
         // Starting vertices have distance zero, regardless of their weight.
-        expected_distance[FIRST_SEED] = 0;
-        expected_distance[SECOND_SEED] = 0;
+        for (int s = 0; s < seed_count; s++) begin
+            expected_distance[seeds[s]] = 0;
+        end
 
         for (int step = 0; step < NUM_VERTICES; step++) begin
             best_vertex = -1;
@@ -149,7 +167,7 @@ module tb_dijkstra_core;
                     $fatal(1, "Vertex %0d distance: expected %0d, got %0d",
                            v, expected_distance[v], actual.distance);
 
-                if (v == int'(FIRST_SEED) || v == int'(SECOND_SEED)) begin
+                if(is_seed(v)) begin
                     if (actual.parent !== NO_PARENT)
                         $fatal(1, "Seed %0d should have no parent, got %h", v, actual.parent);
                 end 
@@ -162,7 +180,7 @@ module tb_dijkstra_core;
                         $fatal(1, "Vertex %0d parent %0d is not on a weighted shortest path", v, parent);
                 end
             end
-            if (actual.distance > max_distance)
+            if (actual.discovered && actual.distance > max_distance)
                 max_distance = actual.distance;
         end
         $display("Maximum distance found: %0d", max_distance);
@@ -176,6 +194,19 @@ module tb_dijkstra_core;
 
         repeat (2) @(negedge clk);
         rst_n = 1'b1;
+
+        seed_count = 9;
+        seeds[0] = 795;
+        seeds[1] = 797;
+        seeds[2] = 798;
+        seeds[3] = 839;
+        seeds[4] = 1119;
+        seeds[5] = 1039;
+        seeds[6] = 919;
+        seeds[7] = 958;
+        seeds[8] = 998;
+
+        build_reference();
 
         for (int query = 0; query < 2; query++) begin
             for (int v = 0; v < NUM_VERTICES; v++) begin
@@ -196,9 +227,18 @@ module tb_dijkstra_core;
                     weight_write_id    = WEIGHT_ID_BITS'(1 + ((v + query) % 3));
                 end
 
-                // The last weight was written at the intermediate rising edge.
                 @(negedge clk);
+
                 weight_write_en = 1'b0;
+                seed_write_en = 1'b1;
+
+                for(int s = 0; s < seed_count; s++) begin
+                    seed_write_addr = s;
+                    seed_write_vertex = seeds[s];
+                    @(negedge clk);
+                end
+
+                seed_write_en = 1'b0;
                 start = 1'b1;
                 start_cycle_counter = 1'b1;
 
