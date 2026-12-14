@@ -8,6 +8,9 @@ module tb_dijkstra_core_overflow;
     localparam int WEIGHT_ID_BITS = 2;
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES);
     localparam int DEGREE_BITS = $clog2(MAX_DEGREE + 1);
+    localparam int MAX_SEEDS = NUM_VERTICES;
+    localparam int SEED_BITS = $clog2(MAX_SEEDS);
+    localparam int SEED_COUNT_BITS = $clog2(MAX_SEEDS + 1);
     localparam string ADJ_FILE = "adjacency_overflow.mem";
     localparam string DEGREE_FILE = "degree_overflow.mem";
 
@@ -34,6 +37,10 @@ module tb_dijkstra_core_overflow;
     logic [VERTEX_BITS-1:0] weight_write_addr = '0;
     logic [WEIGHT_VALUE_BITS-1:0] weight_write_value = '0;
     logic [WEIGHT_ID_BITS-1:0] weight_write_id = '0;
+    logic seed_write_en = 1'b0;
+    logic [SEED_BITS-1:0] seed_write_addr = '0;
+    logic [VERTEX_BITS-1:0] seed_write_vertex = '0;
+    logic [SEED_COUNT_BITS-1:0] seed_count = 2;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
@@ -49,13 +56,16 @@ module tb_dijkstra_core_overflow;
         .WEIGHT_ID_BITS(WEIGHT_ID_BITS),
         .WEIGHT_VALUE_BITS(WEIGHT_VALUE_BITS),
         .ADJ_FILE(ADJ_FILE),
+        .MAX_SEEDS(MAX_SEEDS),
         .DEGREE_FILE(DEGREE_FILE)
     ) dut (
         .clk(clk),
         .rst_n(rst_n),
         .start(start),
-        .first_source_vertex(FIRST_SEED),
-        .second_source_vertex(SECOND_SEED),
+        .seed_write_en(seed_write_en),
+        .seed_count(seed_count),
+        .seed_write_addr(seed_write_addr),
+        .seed_write_vertex(seed_write_vertex),
 
         .weight_write_en(weight_write_en),
         .weight_write_addr(weight_write_addr),
@@ -152,7 +162,7 @@ module tb_dijkstra_core_overflow;
                 if (v == int'(FIRST_SEED) || v == int'(SECOND_SEED)) begin
                     if (actual.parent !== NO_PARENT)
                         $fatal(1, "Seed %0d should have no parent, got %h", v, actual.parent);
-                end 
+                end
                 else begin
                     parent = int'(actual.parent);
                     // Any parent one hop closer along a real edge is valid.
@@ -171,7 +181,7 @@ module tb_dijkstra_core_overflow;
     initial begin
         $fopen(ADJ_FILE, "r");
         $fopen(DEGREE_FILE, "r");
-        
+
         $readmemh(ADJ_FILE, adjacency);
         $readmemh(DEGREE_FILE, degree);
 
@@ -180,54 +190,66 @@ module tb_dijkstra_core_overflow;
 
         for (int query = 0; query < 2; query++) begin
             for (int v = 0; v < NUM_VERTICES; v++) begin
-                case (v) 
+                case (v)
                     0: vertex_weights[v] = 64'sd1;
                     1: vertex_weights[v] = 64'sd1;
                     2: vertex_weights[v] = longint'(INFINITE_DISTANCE) - 1;
-                    3: vertex_weights[v] = 64'sd1; // Max 64-bit signed integer
+                    3: vertex_weights[v] = 64'sd1;
                     4: vertex_weights[v] = 64'sd2;
                     default: vertex_weights[v] = 64'sd1;
                 endcase
             end
             build_reference();
-            // Load an entry cost of 1 and an ID for every vertex.
-               for (int v = 0; v < NUM_VERTICES; v++) begin
-                    @(negedge clk);
-                    weight_write_en   = 1'b1;
-                    weight_write_addr = VERTEX_BITS'(v);
-                    weight_write_value = WEIGHT_VALUE_BITS'(vertex_weights[v]);
-                    case (v) 
-                        0: weight_write_id = 2'd1;
-                        1: weight_write_id = 2'd1;
-                        2: weight_write_id = 2'd3;
-                        3: weight_write_id = 2'd1;
-                        4: weight_write_id = 2'd2;
-                        default: weight_write_id = 2'd1;
+
+            // Load the original overflow-test weights and class IDs.
+            for (int v = 0; v < NUM_VERTICES; v++) begin
+                @(negedge clk);
+                weight_write_en   = 1'b1;
+                weight_write_addr = VERTEX_BITS'(v);
+                weight_write_value = WEIGHT_VALUE_BITS'(vertex_weights[v]);
+                case (v)
+                    0: weight_write_id = 2'd1;
+                    1: weight_write_id = 2'd1;
+                    2: weight_write_id = 2'd3;
+                    3: weight_write_id = 2'd1;
+                    4: weight_write_id = 2'd2;
+                    default: weight_write_id = 2'd1;
                 endcase
-                end
+            end
 
-                // The last weight was written at the intermediate rising edge.
-                @(negedge clk);
-                weight_write_en = 1'b0;
-                start = 1'b1;
-                start_cycle_counter = 1'b1;
+            // The last weight was written at the intermediate rising edge.
+            @(negedge clk);
+            weight_write_en = 1'b0;
 
-                @(negedge clk);
-                start = 1'b0;
+            // Load the same two original seeds through the new seed RAM interface.
+            seed_write_en = 1'b1;
+            seed_write_addr = '0;
+            seed_write_vertex = FIRST_SEED;
+            @(negedge clk);
+            seed_write_addr = SEED_BITS'(1);
+            seed_write_vertex = SECOND_SEED;
+            @(negedge clk);
+            seed_write_en = 1'b0;
 
-                wait (done === 1'b1);
-                start_cycle_counter = 1'b0;
+            start = 1'b1;
+            start_cycle_counter = 1'b1;
 
-                @(negedge clk);
-                check_results();
+            @(negedge clk);
+            start = 1'b0;
 
-                $display("PASS: Query %0d checked all %0d vertices",
-                        query + 1, NUM_VERTICES);
+            wait (done === 1'b1);
+            start_cycle_counter = 1'b0;
 
-                $display("Query %0d completed after %0d cycles",
-                        query + 1, cycle_counter);
+            @(negedge clk);
+            check_results();
 
-                wait (done === 1'b0);
+            $display("PASS: Query %0d checked all %0d vertices",
+                    query + 1, NUM_VERTICES);
+
+            $display("Query %0d completed after %0d cycles",
+                    query + 1, cycle_counter);
+
+            wait (done === 1'b0);
         end
 
         $finish;
@@ -245,6 +267,6 @@ module tb_dijkstra_core_overflow;
         else if (done == 1'b0) begin
             cycle_counter <= cycle_counter + 1;
         end
-    end 
+    end
 
 endmodule

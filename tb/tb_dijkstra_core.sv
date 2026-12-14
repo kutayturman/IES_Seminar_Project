@@ -206,7 +206,7 @@ module tb_dijkstra_core;
         seeds[7] = 958;
         seeds[8] = 998;*/
 
-        build_reference();
+        //build_reference();
 
         for (int query = 0; query < 2; query++) begin
             for (int v = 0; v < NUM_VERTICES; v++) begin
