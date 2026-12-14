@@ -40,11 +40,13 @@ module tb_dijkstra_core;
     logic [SEED_BITS-1:0] seed_write_addr = '0;
     logic [VERTEX_BITS-1:0] seed_write_vertex = '0;
     logic [SEED_COUNT_BITS-1:0] seed_count = 9;
+    logic can_enter_in;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
     longint expected_distance [0:NUM_VERTICES - 1];
     longint vertex_weights [0:NUM_VERTICES - 1];
+    logic vertex_eligible [0:NUM_VERTICES-1];
 
     always #5 clk = ~clk;
 
@@ -65,11 +67,11 @@ module tb_dijkstra_core;
         .seed_count(seed_count),
         .seed_write_addr(seed_write_addr),
         .seed_write_vertex(seed_write_vertex),
+        .can_enter_in(can_enter_in),
         .weight_write_en(weight_write_en),
         .weight_write_addr(weight_write_addr),
         .weight_write_value(weight_write_value),
         .weight_write_id(weight_write_id),
-
         .done(done)
     );
 
@@ -127,7 +129,7 @@ module tb_dijkstra_core;
                     int'(adjacency[best_vertex * MAX_DEGREE + slot]);
 
                 if (!settled[neighbor]) begin
-                    if (vertex_weights[neighbor] >= longint'(INFINITE_DISTANCE) - expected_distance[best_vertex])
+                    if ((vertex_weights[neighbor] >= longint'(INFINITE_DISTANCE) - expected_distance[best_vertex]) || !vertex_eligible[neighbor])
                         continue;
                     candidate = expected_distance[best_vertex]
                                 + vertex_weights[neighbor];
@@ -151,6 +153,8 @@ module tb_dijkstra_core;
         vertex_state_t actual;
         int parent;
         distance_t max_distance;
+        int reachable_count = 0;
+        int unreachable_count = 0;
 
         max_distance = 0;
 
@@ -160,12 +164,14 @@ module tb_dijkstra_core;
             if (expected_distance[v] == -1) begin
                 if (actual !== {1'b0, INFINITE_DISTANCE, NO_PARENT})
                     $fatal(1, "Vertex %0d is unreachable but its state is %h", v, actual);
+                unreachable_count++;
             end else begin
                 if (actual.discovered !== 1'b1)
                     $fatal(1, "Vertex %0d should be discovered, got %b", v, actual.discovered);
                 if (actual.distance !== distance_t'(expected_distance[v]))
                     $fatal(1, "Vertex %0d distance: expected %0d, got %0d",
                            v, expected_distance[v], actual.distance);
+                reachable_count++;
 
                 if(is_seed(v)) begin
                     if (actual.parent !== NO_PARENT)
@@ -184,6 +190,8 @@ module tb_dijkstra_core;
                 max_distance = actual.distance;
         end
         $display("Maximum distance found: %0d", max_distance);
+        $display("Reachable vertices: %0d", reachable_count);
+        $display("Unreachable vertices: %0d", unreachable_count);
     endtask
 
     initial begin
@@ -208,7 +216,15 @@ module tb_dijkstra_core;
 
         //build_reference();
 
-        for (int query = 0; query < 2; query++) begin
+        for (int query = 0; query < 5; query++) begin
+            for (int v = 0; v < NUM_VERTICES; v++) begin
+                case (query)
+                    0, 1: vertex_eligible[v] = 1'b1;
+                    2: vertex_eligible[v] = (v % 5 != 0) || is_seed(v);
+                    3: vertex_eligible[v] = is_seed(v);
+                    4: vertex_eligible[v] = (v % 5 != 0);
+                endcase
+            end
             for (int v = 0; v < NUM_VERTICES; v++) begin
                 case ((v + query) % 3) 
                     0: vertex_weights[v] = 64'sd1;
@@ -218,21 +234,31 @@ module tb_dijkstra_core;
                 endcase
             end
 
-            if (query == 0) begin
-                seed_count = NUM_VERTICES;
+            case (query)
+                0: begin
+                    seed_count = NUM_VERTICES;
 
-                for (int s = 0; s < seed_count; s++)
-                    seeds[s] = vertex_id_t'(s);
-            end
-            else begin
-                seed_count = 1;
-                seeds[0] = 720;
-            end
+                    for (int s = 0; s < seed_count; s++)
+                        seeds[s] = vertex_id_t'(s);
+                end
+
+                1, 4: begin
+                    seed_count = 1;
+                    seeds[0] = 720;
+                end
+
+                2, 3: begin
+                    seed_count = 2;
+                    seeds[0] = 1438;
+                    seeds[1] = 1439;
+                end
+            endcase
 
             build_reference();
             // Load an entry cost of 1 and an ID for every vertex.
                for (int v = 0; v < NUM_VERTICES; v++) begin
                     @(negedge clk);
+                    can_enter_in = vertex_eligible[v];
                     weight_write_en   = 1'b1;
                     weight_write_addr = VERTEX_BITS'(v);
                     weight_write_value = WEIGHT_VALUE_BITS'(vertex_weights[v]);
@@ -276,7 +302,7 @@ module tb_dijkstra_core;
     end
 
     initial begin
-        #5ms;
+        #10ms;
         $fatal(1, "Timed out");
     end
 

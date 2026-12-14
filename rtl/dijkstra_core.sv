@@ -19,6 +19,7 @@ module dijkstra_core #(
     input logic start,
     input logic weight_write_en,
     input logic seed_write_en,
+    input logic can_enter_in,
     input logic [VERTEX_BITS-1:0] weight_write_addr,
     input logic [WEIGHT_VALUE_BITS-1:0] weight_write_value,
     input logic [WEIGHT_ID_BITS-1:0] weight_write_id,
@@ -93,6 +94,8 @@ logic [VERTEX_BITS-1:0] seed_read_vertex;
 logic [SEED_COUNT_BITS-1:0] seed_index;
 logic [SEED_COUNT_BITS-1:0] seed_count_reg;
 
+logic can_enter_out;
+
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
 
@@ -121,12 +124,14 @@ vertex_weight_ram #(
 ) weight_ram (
     .clk(clk),
     .write_en(weight_write_en),
+    .can_enter_in(can_enter_in),
     .write_addr(weight_write_addr),
     .read_addr(neighbor_out),
     .weight_write_value(weight_write_value),
     .weight_write_id(weight_write_id),
     .weight_read_id(current_weight_id),
-    .weight_read_value(current_weight_value)
+    .weight_read_value(current_weight_value),
+    .can_enter_out(can_enter_out)
 );
 
 seed_ram #(
@@ -282,8 +287,8 @@ always_comb begin
         end
 
         CHECK_NEIGHBOR: begin
-            if (!vertex_read.discovered) begin
-                if (!queue_busy) begin
+            if (!vertex_read.discovered && can_enter_out)begin
+                if (!queue_busy)  begin
                     extended_distance = {1'b0, current_distance} + {1'b0, current_weight_value};
                     if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
                         next_state = ACK_NEIGHBOR;

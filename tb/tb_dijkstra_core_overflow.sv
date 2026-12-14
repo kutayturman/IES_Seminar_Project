@@ -22,8 +22,7 @@ module tb_dijkstra_core_overflow;
         vertex_id_t parent;
     } vertex_state_t;
 
-    localparam vertex_id_t FIRST_SEED  = 0;
-    localparam vertex_id_t SECOND_SEED = 1;
+    vertex_id_t seeds [0:MAX_SEEDS-1];
     localparam vertex_id_t NO_PARENT = '1;
     localparam distance_t INFINITE_DISTANCE = 64'h7FFFFFFFFFFFFFFF;
 
@@ -41,11 +40,13 @@ module tb_dijkstra_core_overflow;
     logic [SEED_BITS-1:0] seed_write_addr = '0;
     logic [VERTEX_BITS-1:0] seed_write_vertex = '0;
     logic [SEED_COUNT_BITS-1:0] seed_count = 2;
+    logic can_enter_in;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
     longint expected_distance [0:NUM_VERTICES - 1];
     longint vertex_weights [0:NUM_VERTICES - 1];
+    logic vertex_eligible [0:NUM_VERTICES-1];
 
     always #5 clk = ~clk;
 
@@ -66,14 +67,22 @@ module tb_dijkstra_core_overflow;
         .seed_count(seed_count),
         .seed_write_addr(seed_write_addr),
         .seed_write_vertex(seed_write_vertex),
-
+        .can_enter_in(can_enter_in),
         .weight_write_en(weight_write_en),
         .weight_write_addr(weight_write_addr),
         .weight_write_value(weight_write_value),
         .weight_write_id(weight_write_id),
-
         .done(done)
     );
+
+    function automatic bit is_seed(input int vertex);
+        for(int s = 0; s < seed_count; s++) begin
+            if(seeds[s] == vertex)
+            return 1;
+        end
+
+        return 0;
+    endfunction;
 
     task automatic build_reference();
         bit settled [0:NUM_VERTICES - 1];
@@ -87,8 +96,9 @@ module tb_dijkstra_core_overflow;
         end
 
         // Starting vertices have distance zero, regardless of their weight.
-        expected_distance[FIRST_SEED] = 0;
-        expected_distance[SECOND_SEED] = 0;
+        for (int s = 0; s < seed_count; s++) begin
+            expected_distance[seeds[s]] = 0;
+        end
 
         for (int step = 0; step < NUM_VERTICES; step++) begin
             best_vertex = -1;
@@ -119,7 +129,7 @@ module tb_dijkstra_core_overflow;
                     int'(adjacency[best_vertex * MAX_DEGREE + slot]);
 
                 if (!settled[neighbor]) begin
-                    if (vertex_weights[neighbor] >= longint'(INFINITE_DISTANCE) - expected_distance[best_vertex])
+                    if ((vertex_weights[neighbor] >= longint'(INFINITE_DISTANCE) - expected_distance[best_vertex]) || !vertex_eligible[neighbor])
                         continue;
                     candidate = expected_distance[best_vertex]
                                 + vertex_weights[neighbor];
@@ -159,10 +169,10 @@ module tb_dijkstra_core_overflow;
                     $fatal(1, "Vertex %0d distance: expected %0d, got %0d",
                            v, expected_distance[v], actual.distance);
 
-                if (v == int'(FIRST_SEED) || v == int'(SECOND_SEED)) begin
+                if(is_seed(v)) begin
                     if (actual.parent !== NO_PARENT)
                         $fatal(1, "Seed %0d should have no parent, got %h", v, actual.parent);
-                end
+                end 
                 else begin
                     parent = int'(actual.parent);
                     // Any parent one hop closer along a real edge is valid.
@@ -189,7 +199,11 @@ module tb_dijkstra_core_overflow;
         rst_n = 1'b1;
 
         for (int query = 0; query < 2; query++) begin
+            seeds[0] = 0;
+            seeds[1] = 1;
+
             for (int v = 0; v < NUM_VERTICES; v++) begin
+                vertex_eligible[v] = 1'b1;
                 case (v)
                     0: vertex_weights[v] = 64'sd1;
                     1: vertex_weights[v] = 64'sd1;
@@ -199,11 +213,13 @@ module tb_dijkstra_core_overflow;
                     default: vertex_weights[v] = 64'sd1;
                 endcase
             end
+
             build_reference();
 
             // Load the original overflow-test weights and class IDs.
             for (int v = 0; v < NUM_VERTICES; v++) begin
                 @(negedge clk);
+                can_enter_in = vertex_eligible[v];
                 weight_write_en   = 1'b1;
                 weight_write_addr = VERTEX_BITS'(v);
                 weight_write_value = WEIGHT_VALUE_BITS'(vertex_weights[v]);
@@ -220,17 +236,15 @@ module tb_dijkstra_core_overflow;
             // The last weight was written at the intermediate rising edge.
             @(negedge clk);
             weight_write_en = 1'b0;
-
-            // Load the same two original seeds through the new seed RAM interface.
             seed_write_en = 1'b1;
-            seed_write_addr = '0;
-            seed_write_vertex = FIRST_SEED;
-            @(negedge clk);
-            seed_write_addr = SEED_BITS'(1);
-            seed_write_vertex = SECOND_SEED;
-            @(negedge clk);
-            seed_write_en = 1'b0;
 
+            for(int s = 0; s < seed_count; s++) begin
+                seed_write_addr = s;
+                seed_write_vertex = seeds[s];
+                @(negedge clk);
+            end
+
+            seed_write_en = 1'b0;
             start = 1'b1;
             start_cycle_counter = 1'b1;
 
@@ -256,7 +270,7 @@ module tb_dijkstra_core_overflow;
     end
 
     initial begin
-        #5ms;
+        #10ms;
         $fatal(1, "Timed out");
     end
 
