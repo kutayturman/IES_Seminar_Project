@@ -195,7 +195,7 @@ module tb_dijkstra_core;
         repeat (2) @(negedge clk);
         rst_n = 1'b1;
 
-        seed_count = 9;
+        /*seed_count = 9;
         seeds[0] = 795;
         seeds[1] = 797;
         seeds[2] = 798;
@@ -204,7 +204,7 @@ module tb_dijkstra_core;
         seeds[5] = 1039;
         seeds[6] = 919;
         seeds[7] = 958;
-        seeds[8] = 998;
+        seeds[8] = 998;*/
 
         build_reference();
 
@@ -217,6 +217,18 @@ module tb_dijkstra_core;
                     default: vertex_weights[v] = 64'sd1;
                 endcase
             end
+
+            if (query == 0) begin
+                seed_count = NUM_VERTICES;
+
+                for (int s = 0; s < seed_count; s++)
+                    seeds[s] = vertex_id_t'(s);
+            end
+            else begin
+                seed_count = 1;
+                seeds[0] = 720;
+            end
+
             build_reference();
             // Load an entry cost of 1 and an ID for every vertex.
                for (int v = 0; v < NUM_VERTICES; v++) begin
