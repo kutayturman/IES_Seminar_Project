@@ -3,13 +3,11 @@ module dijkstra_core #(
     parameter int MAX_DEGREE = 11,
     parameter string ADJ_FILE = "adjacency1440.mem",
     parameter string DEGREE_FILE = "degree1440.mem",
-    parameter int DISTANCE_BITS = 32,
-    parameter int WEIGHT_VALUE_BITS = 32,
+    parameter int DISTANCE_BITS = 64,
+    parameter int WEIGHT_VALUE_BITS = 64,
     parameter int WEIGHT_ID_BITS = 2,
     parameter int NUM_FIFO = 4,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
-    localparam int DEGREE_W = $clog2(MAX_DEGREE + 1),
-    localparam int SLOT_BITS = $clog2(MAX_DEGREE),
     localparam int FIFO_BITS = $clog2(NUM_FIFO),
     localparam int STATE_BITS = 1 + DISTANCE_BITS + VERTEX_BITS
 )(
@@ -50,6 +48,8 @@ typedef struct packed {
 
 state_t current_state, next_state;
 
+localparam longint INFINITE_DISTANCE = 64'h7FFFFFFFFFFFFFFF;
+
 logic write_en;
 logic init_done;
 logic [VERTEX_BITS-1:0] write_addr;
@@ -60,17 +60,16 @@ logic [VERTEX_BITS-1:0] vertex_id;
 logic [VERTEX_BITS-1:0] vertex_id2;
 logic [VERTEX_BITS-1:0] clear_addr;
 logic [DISTANCE_BITS-1:0] current_distance;
+logic [DISTANCE_BITS:0] extended_distance;
 
 logic [VERTEX_BITS-1:0] neighbor_out;
 logic [VERTEX_BITS-1:0] neighbor_id;
-logic [DEGREE_W-1:0] degree_out;
 
 logic enq_valid;
 logic [FIFO_BITS-1:0] enq_fifo;
 logic [VERTEX_BITS-1:0] enq_vertex;
 logic [DISTANCE_BITS-1:0] enq_distance;
 logic deq_valid;
-logic [FIFO_BITS-1:0] deq_fifo;
 logic queue_busy;
 logic queue_done;
 logic [FIFO_BITS-1:0] selected_fifo;
@@ -85,7 +84,7 @@ logic expand_start, expand_busy, expand_done;
 logic neighbor_valid, neighbor_ready;
 logic seeds_initialized;
 
-localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, {DISTANCE_BITS{1'b1}}, {VERTEX_BITS{1'b1}}};
+localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
 
 assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_STATE;
@@ -213,6 +212,7 @@ always_comb begin
     enq_fifo = '0;
     enq_vertex = '0;
     enq_distance = '1;
+    extended_distance = '0;
 
     case (current_state)
 
@@ -260,20 +260,26 @@ always_comb begin
         CHECK_NEIGHBOR: begin
             if (!vertex_read.discovered) begin
                 if (!queue_busy) begin
-                    write_en = 1'b1;
-                    write_addr = neighbor_id;
-
-                    vertex_write = '{
+                    extended_distance = {1'b0, current_distance} + {1'b0, current_weight_value};
+                    if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
+                        next_state = ACK_NEIGHBOR;
+                    end
+                    else begin
+                        write_en = 1'b1;
+                        write_addr = neighbor_id;
+                        vertex_write = '{
                         discovered: 1'b1,
-                        distance: current_distance + current_weight_value,
-                        parent: vertex_id
+                        distance: extended_distance[DISTANCE_BITS-1:0],
+                        parent: vertex_id 
                     };
-                    enq_valid = 1'b1;
-                    enq_fifo = current_weight_id;
-                    enq_vertex   = neighbor_id;
-                    enq_distance = vertex_write.distance;
 
-                    next_state = WAIT_NEIGHBOR_ENQUEUE;
+                        enq_valid = 1'b1;
+                        enq_fifo = current_weight_id;
+                        enq_vertex   = neighbor_id;
+                        enq_distance = vertex_write.distance;
+
+                        next_state = WAIT_NEIGHBOR_ENQUEUE;
+                    end
                 end
                 else
                     next_state = CHECK_NEIGHBOR;  

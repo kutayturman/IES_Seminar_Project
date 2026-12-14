@@ -3,8 +3,8 @@
 module tb_dijkstra_core;
     localparam int NUM_VERTICES = 1440;
     localparam int MAX_DEGREE = 11;
-    localparam int DISTANCE_BITS = 32;
-    localparam int WEIGHT_VALUE_BITS = 32;
+    localparam int DISTANCE_BITS = 64;
+    localparam int WEIGHT_VALUE_BITS = 64;
     localparam int WEIGHT_ID_BITS = 2;
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES);
     localparam int DEGREE_BITS = $clog2(MAX_DEGREE + 1);
@@ -22,11 +22,13 @@ module tb_dijkstra_core;
     localparam vertex_id_t FIRST_SEED  = 1438;
     localparam vertex_id_t SECOND_SEED = 1439;
     localparam vertex_id_t NO_PARENT = '1;
-    localparam distance_t INFINITE_DISTANCE = '1;
+    localparam distance_t INFINITE_DISTANCE = 64'h7FFFFFFFFFFFFFFF;
 
     logic clk = 1'b0;
     logic rst_n = 1'b0;
     logic start = 1'b0;
+    logic start_cycle_counter = 1'b0;
+    logic [31:0] cycle_counter = 0;
     logic done;
     logic weight_write_en = 1'b0;
     logic [VERTEX_BITS-1:0] weight_write_addr = '0;
@@ -35,8 +37,8 @@ module tb_dijkstra_core;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
-    int expected_distance [0:NUM_VERTICES - 1];
-    int vertex_weights [0:NUM_VERTICES - 1];
+    longint expected_distance [0:NUM_VERTICES - 1];
+    longint vertex_weights [0:NUM_VERTICES - 1];
 
     always #5 clk = ~clk;
 
@@ -67,7 +69,7 @@ module tb_dijkstra_core;
         bit settled [0:NUM_VERTICES - 1];
         int best_vertex;
         int neighbor;
-        int candidate;
+        longint candidate;
 
         for (int v = 0; v < NUM_VERTICES; v++) begin
             expected_distance[v] = -1;
@@ -107,11 +109,12 @@ module tb_dijkstra_core;
                     int'(adjacency[best_vertex * MAX_DEGREE + slot]);
 
                 if (!settled[neighbor]) begin
+                    if (vertex_weights[neighbor] >= longint'(INFINITE_DISTANCE) - expected_distance[best_vertex])
+                        continue;
                     candidate = expected_distance[best_vertex]
                                 + vertex_weights[neighbor];
 
-                    if (expected_distance[neighbor] == -1 ||
-                        candidate < expected_distance[neighbor])
+                    if (expected_distance[neighbor] == -1 || candidate < expected_distance[neighbor])
                         expected_distance[neighbor] = candidate;
                 end
             end
@@ -129,6 +132,9 @@ module tb_dijkstra_core;
     task automatic check_results();
         vertex_state_t actual;
         int parent;
+        distance_t max_distance;
+
+        max_distance = 0;
 
         for (int v = 0; v < NUM_VERTICES; v++) begin
             actual = dut.vertex_state_ram.vertex_state[v];
@@ -156,7 +162,10 @@ module tb_dijkstra_core;
                         $fatal(1, "Vertex %0d parent %0d is not on a weighted shortest path", v, parent);
                 end
             end
+            if (actual.distance > max_distance)
+                max_distance = actual.distance;
         end
+        $display("Maximum distance found: %0d", max_distance);
     endtask
 
     initial begin
@@ -164,36 +173,53 @@ module tb_dijkstra_core;
         $fopen(DEGREE_FILE, "r");
         $readmemh(ADJ_FILE, adjacency);
         $readmemh(DEGREE_FILE, degree);
-        // Vertex weights repeat: 1, 2, 3, 1, 2, 3, ...
-        for (int v = 0; v < NUM_VERTICES; v++)
-            vertex_weights[v] = 1 + 4 * (v % 3);
 
-        build_reference();
         repeat (2) @(negedge clk);
         rst_n = 1'b1;
 
-        // Load an entry cost of 1 and an ID for every vertex.
-        for (int v = 0; v < NUM_VERTICES; v++) begin
-            @(negedge clk);
-            weight_write_en   = 1'b1;
-            weight_write_addr = VERTEX_BITS'(v);
-            weight_write_value = distance_t'(vertex_weights[v]);
-            weight_write_id   = WEIGHT_ID_BITS'(1 + (v % 3));
+        for (int query = 0; query < 2; query++) begin
+            for (int v = 0; v < NUM_VERTICES; v++) begin
+                case ((v + query) % 3) 
+                    0: vertex_weights[v] = 64'sd1;
+                    1: vertex_weights[v] = 64'sd16687823;
+                    2: vertex_weights[v] = 64'sd278483455219045;
+                    default: vertex_weights[v] = 64'sd1;
+                endcase
+            end
+            build_reference();
+            // Load an entry cost of 1 and an ID for every vertex.
+               for (int v = 0; v < NUM_VERTICES; v++) begin
+                    @(negedge clk);
+                    weight_write_en   = 1'b1;
+                    weight_write_addr = VERTEX_BITS'(v);
+                    weight_write_value = WEIGHT_VALUE_BITS'(vertex_weights[v]);
+                    weight_write_id    = WEIGHT_ID_BITS'(1 + ((v + query) % 3));
+                end
+
+                // The last weight was written at the intermediate rising edge.
+                @(negedge clk);
+                weight_write_en = 1'b0;
+                start = 1'b1;
+                start_cycle_counter = 1'b1;
+
+                @(negedge clk);
+                start = 1'b0;
+
+                wait (done === 1'b1);
+                start_cycle_counter = 1'b0;
+
+                @(negedge clk);
+                check_results();
+
+                $display("PASS: Query %0d checked all %0d vertices",
+                        query + 1, NUM_VERTICES);
+
+                $display("Query %0d completed after %0d cycles",
+                        query + 1, cycle_counter);
+
+                wait (done === 1'b0);
         end
 
-        // The last weight was written at the intermediate rising edge.
-        @(negedge clk);
-        weight_write_en = 1'b0;
-        start = 1'b1;
-
-        @(negedge clk);
-        start = 1'b0;
-
-        wait (done === 1'b1);
-        @(negedge clk);
-        check_results();
-        $display( "PASS: mixed weights 1,5,9 checked distances, discovery, and parents for all %0d vertices from sources %0d and %0d",
-            NUM_VERTICES, FIRST_SEED, SECOND_SEED);
         $finish;
     end
 
@@ -201,4 +227,14 @@ module tb_dijkstra_core;
         #5ms;
         $fatal(1, "Timed out");
     end
+
+    always_ff @(posedge clk ) begin
+        if (!start_cycle_counter && !done) begin
+            cycle_counter <= 32'b0;
+        end
+        else if (done == 1'b0) begin
+            cycle_counter <= cycle_counter + 1;
+        end
+    end 
+
 endmodule
