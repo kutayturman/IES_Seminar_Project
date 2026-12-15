@@ -31,7 +31,6 @@ logic no_neighbor;
 
 typedef enum logic [1:0] {
     IDLE,
-    READ_ROM,
     OUTPUT,
     DONE
 } state_t;
@@ -56,9 +55,6 @@ assign done = (current_state == DONE);
 assign advance_to_next_neighbor = (neighbor_ready) && (neighbor_valid);
 assign no_neighbor = (rom_degree_out == 0);
 
-assign rom_vertex_in = vertex_reg;
-assign rom_slot_in = slot_counter;
-
 assign neighbor_out = rom_neighbor_out;
 
 always_ff @(posedge clk or negedge rst_n) begin
@@ -81,17 +77,18 @@ end
 always_comb begin
     next_state = current_state; // Default to current state
     neighbor_valid = 1'b0;
+    rom_slot_in = '0;
+    rom_vertex_in = vertex_reg; // Default to the current vertex in the ROM
     case (current_state)
         IDLE: begin
             if (start) begin
-                next_state = READ_ROM; // If start is asserted, go to READ_ROM state
+                next_state = OUTPUT; // If start is asserted, go to OUTPUT state
+                rom_slot_in = '0; // Reset slot counter for new vertex
+                rom_vertex_in = vertex_in; // Load the new vertex into the ROM
             end
             else begin
                 next_state = IDLE;
             end
-        end
-        READ_ROM: begin
-            next_state = OUTPUT; // After reading ROM, go to OUTPUT state
         end
         OUTPUT: begin
             if (rom_degree_out > 0 && slot_counter < rom_degree_out)
@@ -102,12 +99,20 @@ always_comb begin
                 next_state = DONE;
             else if (slot_counter == rom_degree_out-1) begin
                 if (advance_to_next_neighbor)
-                next_state = DONE; // If all neighbors have been output, go to DONE state
+                    next_state = DONE; // If all neighbors have been output, go to DONE state
                 else
-                next_state = OUTPUT;
+                    next_state = OUTPUT;
             end
-            else if (advance_to_next_neighbor) begin
-                next_state = READ_ROM;
+
+            if (advance_to_next_neighbor && slot_counter < rom_degree_out-1) begin
+                // Request the next neighbor from the ROM during the
+                // current neighbor's acknowledgment, that way we do not need
+                // to return to READ_ROM between neighbors. Keep the current slot
+                // if the core is not ready or the last neighbor has been reached.
+                rom_slot_in = slot_counter + 1;
+            end
+            else begin
+                rom_slot_in = slot_counter;
             end
         end
         DONE: begin

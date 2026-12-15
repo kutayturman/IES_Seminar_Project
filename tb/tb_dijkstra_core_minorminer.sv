@@ -49,7 +49,7 @@ module tb_dijkstra_core_minorminer;
     logic vertex_eligible [0:NUM_VERTICES-1];
     logic [WEIGHT_ID_BITS-1:0] weight_ids [0:NUM_VERTICES - 1];
 
-    localparam int NUM_STATES = 15;
+    localparam int NUM_STATES = 14;
     int unsigned state_cycles [0:NUM_STATES-1];
 
     always #5 clk = ~clk;

@@ -36,9 +36,7 @@ typedef enum logic [3:0] {
     SEED_SOURCE,
     START_EXPANSION,
     READ_NEIGHBOR,
-    VISIT_NEIGHBOR,
     CHECK_NEIGHBOR,
-    ACK_NEIGHBOR,
     WAIT_NEIGHBOR_ENQUEUE,
     ENQUEUE_SOURCE,
     WAIT_SOURCE_ENQUEUE,
@@ -102,7 +100,6 @@ localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {V
 assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_STATE;
 assign done = (current_state == DONE);
 assign expand_start = (current_state == START_EXPANSION) && !expand_busy;
-assign neighbor_ready = (current_state == ACK_NEIGHBOR);
 assign seed_read_addr = SEED_BITS'(seed_index);
 
 vertex_state #(
@@ -212,8 +209,9 @@ always_ff @(posedge clk or negedge rst_n) begin
             // output becomes valid after the READ_SEED clock edge.
             vertex_id <= seed_read_vertex;
         end
-        else if (current_state == VISIT_NEIGHBOR) begin
-            neighbor_id <= neighbor_out;
+        else if (current_state == READ_NEIGHBOR) begin
+            if(neighbor_valid)
+                neighbor_id <= neighbor_out;
         end
         else if (current_state == WAIT_SOURCE_ENQUEUE) begin
             if (queue_done && seed_index < seed_count_reg - 1) begin
@@ -238,6 +236,7 @@ always_comb begin
     enq_vertex = '0;
     enq_distance = '1;
     extended_distance = '0;
+    neighbor_ready = 1'b0;
 
     case (current_state)
 
@@ -279,11 +278,7 @@ always_comb begin
             if(expand_done)
                 next_state = PICK_NEXT;
             else if(neighbor_valid)
-                next_state = VISIT_NEIGHBOR;
-        end
-
-        VISIT_NEIGHBOR: begin
-            next_state = CHECK_NEIGHBOR;
+                next_state = CHECK_NEIGHBOR;
         end
 
         CHECK_NEIGHBOR: begin
@@ -291,7 +286,8 @@ always_comb begin
                 if (!queue_busy)  begin
                     extended_distance = {1'b0, current_distance} + {1'b0, current_weight_value};
                     if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
-                        next_state = ACK_NEIGHBOR;
+                        next_state = READ_NEIGHBOR;
+                        neighbor_ready = 1'b1;
                     end
                     else begin
                         write_en = 1'b1;
@@ -314,18 +310,16 @@ always_comb begin
                     next_state = CHECK_NEIGHBOR;  
             end
             else begin
-                next_state = ACK_NEIGHBOR;  
+                next_state = READ_NEIGHBOR;
+                neighbor_ready = 1'b1;  
             end
         end
 
         WAIT_NEIGHBOR_ENQUEUE: begin
             if (queue_done) begin
-                next_state = ACK_NEIGHBOR;
+                next_state = READ_NEIGHBOR;
+                neighbor_ready = 1'b1;
             end
-        end
-
-        ACK_NEIGHBOR: begin
-            next_state = READ_NEIGHBOR;
         end
 
         ENQUEUE_SOURCE: begin
