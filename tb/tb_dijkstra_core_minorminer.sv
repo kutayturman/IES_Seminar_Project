@@ -49,6 +49,9 @@ module tb_dijkstra_core_minorminer;
     logic vertex_eligible [0:NUM_VERTICES-1];
     logic [WEIGHT_ID_BITS-1:0] weight_ids [0:NUM_VERTICES - 1];
 
+    localparam int NUM_STATES = 15;
+    int unsigned state_cycles [0:NUM_STATES-1];
+
     always #5 clk = ~clk;
 
     dijkstra_core #(
@@ -92,6 +95,14 @@ module tb_dijkstra_core_minorminer;
         end
         return 1'b0;
     endfunction
+
+    task automatic print_profiling();
+        $display("Cycle count: %0d", cycle_counter);
+        for (int i = 0; i < NUM_STATES; i++) begin
+            $display("State %0d: %0d cycles", i, state_cycles[i]);
+        end
+    endtask
+
 
     task automatic check_results();
         vertex_state_t actual;
@@ -192,6 +203,8 @@ module tb_dijkstra_core_minorminer;
 
         $display("Completed after %0d cycles", cycle_counter);
 
+        print_profiling();
+
         wait (done === 1'b0);
             $finish;
     end
@@ -205,9 +218,13 @@ module tb_dijkstra_core_minorminer;
     always_ff @(posedge clk ) begin
         if (!start_cycle_counter && !done) begin
             cycle_counter <= 32'b0;
+            for (int i = 0; i < NUM_STATES; i++) begin
+                state_cycles[i] <= 0;
+            end
         end
         else if (done == 1'b0) begin
             cycle_counter <= cycle_counter + 1;
+            state_cycles[dut.current_state] <= state_cycles[dut.current_state] + 1;
         end
     end 
 

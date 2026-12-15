@@ -1,0 +1,93 @@
+# Dijkstra V2
+
+**Date:** 15 December 2026  
+**Branch:** `dijkstra_v2`  
+**Target FPGA:** Digilent Cmod S7-25, 100 MHz
+
+## 1. Implementation
+
+My goal in V2 was to implement the shortest path search used by MinorMiner. I extended V1 to support:
+
+- Node weighted Dijkstra with four FIFOs (one for seeds and three for different vertex costs).
+- Separate FIFO IDs and 64 bit weights and distances.
+- Overflow protection using a 65 bit intermediate sum.
+- Variable seed count and vertex eligibility masks.
+- Consecutive queries without resetting the design.
+
+I kept neighbor processing and queue operations sequential to make the implementation easier to verify.
+
+## 2. Synthetic tests
+
+I compared the RTL against an independent Dijkstra implementation in the testbench, checking distances, discovery flags and parent validity for all 1,440 vertices.
+
+| Query | Configuration | Reachable | Unreachable | Cycles | Result |
+|---|---|---:|---:|---:|---|
+| 1 | All vertices are seeds | 1,440 | 0 | 93,441 | PASS |
+| 2 | Single seed, no restrictions | 1,440 | 0 | 88,966 | PASS |
+| 3 | Two seeds, partial mask | 1,153 | 287 | 71,848 | PASS |
+| 4 | Only two seeds eligible | 2 | 1,438 | 1,523 | PASS |
+| 5 | Ineligible seed, partial mask | 1,153 | 287 | 71,793 | PASS |
+
+All 7,200 vertex-state checks passed without resetting the DUT between queries. I also tested overflow on a five-vertex graph. The recorded run passed in 65 cycles and reached the largest valid distance, `0x7FFFFFFFFFFFFFFE`.
+
+## 3. MinorMiner trace validation
+
+I used `v3-varied-cost-query.txt` to test an actual MinorMiner search. The query contains 1,440 vertices, 15,232 directed adjacency entries, nine seeds and three non-seed costs (1, 16,687,823 and 278,483,455,219,045). All vertices are eligible.
+
+The first simulation failed at vertex 1322 (expected 23, got 22). Comparing the topologies showed that 198 adjacency lists differed. An independent software search reproduced the failure and found 111 incorrect distances with the old ROM topology. I generated new adjacency and degree files directly from the trace without changing the RTL.
+
+The corrected simulation produced:
+
+```text
+Maximum distance found: 278483471906873
+Reachable vertices: 1440
+Unreachable vertices: 0
+PASS: Checked all 1440 vertices
+Completed after 89145 cycles
+```
+
+All distances, discovery flags and parent validity checks passed.
+
+## 4. Performance
+
+| Implementation | Cycles | Latency |
+|---|---:|---:|
+| MinorMiner CPU (measured median) | — | 139.615 µs |
+| V2 RTL simulation | 89,145 | 891.450 µs |
+| Python model, without prefetch | 15,070 | 150.700 µs |
+| Python model, with prefetch | 12,360 | 123.600 µs |
+
+At an assumed 100 MHz, V2 is 6.39× slower than the CPU. To beat the CPU, I need to reduce the cycle count by about 84.34% to at most 13,961 cycles. The Python model assumes two neighbor lanes and four memory banks.
+
+### FSM profiling
+
+I added a counter for each FSM state to find where most cycles are spent.
+
+| State | Cycles |
+|---|---:|
+| `IDLE` | 1 |
+| `CLEAR_STATE` | 1,440 |
+| `READ_SEED` | 9 |
+| `SEED_SOURCE` | 9 |
+| `START_EXPANSION` | 1,440 |
+| `READ_NEIGHBOR` | 31,904 |
+| `VISIT_NEIGHBOR` | 15,232 |
+| `CHECK_NEIGHBOR` | 15,232 |
+| `ACK_NEIGHBOR` | 15,232 |
+| `WAIT_NEIGHBOR_ENQUEUE` | 2,862 |
+| `ENQUEUE_SOURCE` | 9 |
+| `WAIT_SOURCE_ENQUEUE` | 18 |
+| `PICK_NEXT` | 1,441 |
+| `WAIT_DEQUEUE` | 4,316 |
+| `DONE` | 0 |
+| **Total** | **89,145** |
+
+The four main neighbor processing states account for 77,600 cycles (87.05%). Each adjacency entry takes five cycles, excluding queue insertion and per vertex overhead. Even at one neighbor per cycle, 15,232 adjacency entries would exceed the CPU cycle budget at 100 MHz.
+
+## 5. Next steps
+
+I will keep V2 as my functional baseline and focus on performance in V3, mainly by reducing FSM overhead, pipelining neighbor processing, improving queue operations and introducing parallel neighbor processing through memory banking.
+
+## 6. AI usage
+
+I have used AI to help me format this README and fix my grammar and spelling in certain places.
