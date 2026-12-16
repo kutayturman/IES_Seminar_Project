@@ -38,7 +38,6 @@ typedef enum logic [3:0] {
     CLEAR_STATE,
     READ_SEED,
     SEED_SOURCE,
-    START_EXPANSION,
     READ_NEIGHBOR,
     CHECK_NEIGHBOR,
     PROCESS_NEIGHBOR,
@@ -107,7 +106,7 @@ localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {V
 
 assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_STATE;
 assign done = (current_state == DONE);
-assign expand_start = (current_state == START_EXPANSION) && !expand_busy;
+assign expand_start = (current_state == WAIT_DEQUEUE) && !expand_busy;
 assign seed_read_addr = SEED_BITS'(seed_index);
 assign internal_vertex_read_addr = (neighbor_ready && neighbor_valid) ? neighbor_out : neighbor_id;
 assign vertex_read_addr = (current_state == IDLE) ? external_vertex_read_addr : internal_vertex_read_addr;
@@ -292,11 +291,6 @@ always_comb begin
             next_state = ENQUEUE_SOURCE;
         end
 
-        START_EXPANSION: begin
-            if (expand_start)
-                next_state = READ_NEIGHBOR;
-        end
-
         READ_NEIGHBOR: begin
             if(expand_done || expand_done_reg)
                 next_state = PICK_NEXT;
@@ -392,7 +386,7 @@ always_comb begin
 
         WAIT_DEQUEUE: begin
             if(queue_done)
-                next_state = START_EXPANSION;
+                next_state = READ_NEIGHBOR;
         end
 
         DONE: begin
