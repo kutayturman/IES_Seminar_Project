@@ -93,6 +93,8 @@ logic [SEED_COUNT_BITS-1:0] seed_index;
 logic [SEED_COUNT_BITS-1:0] seed_count_reg;
 
 logic can_enter_out;
+logic expand_done_reg;
+logic [VERTEX_BITS-1:0] vertex_read_addr;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
@@ -102,6 +104,7 @@ assign done = (current_state == DONE);
 assign expand_start = (current_state == START_EXPANSION) && !expand_busy;
 assign seed_read_addr = SEED_BITS'(seed_index);
 
+assign vertex_read_addr = (neighbor_ready && neighbor_valid) ? neighbor_out : neighbor_id;
 vertex_state #(
     .NUM_VERTICES(NUM_VERTICES),
     .DISTANCE_BITS(DISTANCE_BITS)
@@ -109,7 +112,7 @@ vertex_state #(
     .clk(clk),
     .write_en(write_en),
     .write_addr(write_addr),
-    .read_addr(neighbor_out),
+    .read_addr(vertex_read_addr),
     .vertex_write(vertex_write),
     .vertex_read(vertex_read)
 );
@@ -123,7 +126,7 @@ vertex_weight_ram #(
     .write_en(weight_write_en),
     .can_enter_in(can_enter_in),
     .write_addr(weight_write_addr),
-    .read_addr(neighbor_out),
+    .read_addr(vertex_read_addr),
     .weight_write_value(weight_write_value),
     .weight_write_id(weight_write_id),
     .weight_read_id(current_weight_id),
@@ -191,6 +194,8 @@ always_ff @(posedge clk or negedge rst_n) begin
         clear_addr <= '0;
         seed_index <= '0;
         seed_count_reg <= '0;
+        expand_done_reg <= 1'b0;
+        neighbor_id <= '0;
     end else begin
         current_state <= next_state;
         if (current_state == IDLE && start) begin
@@ -209,19 +214,24 @@ always_ff @(posedge clk or negedge rst_n) begin
             // output becomes valid after the READ_SEED clock edge.
             vertex_id <= seed_read_vertex;
         end
-        else if (current_state == READ_NEIGHBOR) begin
-            if(neighbor_valid)
-                neighbor_id <= neighbor_out;
-        end
         else if (current_state == WAIT_SOURCE_ENQUEUE) begin
             if (queue_done && seed_index < seed_count_reg - 1) begin
                 seed_index <= seed_index + 1;
             end
         end
         else if (current_state == PICK_NEXT && deq_valid) begin
+            expand_done_reg <= 1'b0;
             vertex_id        <= vertex_out;
             current_distance <= distance_out;
         end
+
+        if(expand_done) 
+            expand_done_reg <= 1'b1;
+        if(expand_start)
+            expand_done_reg <= 1'b0;
+
+        if(neighbor_ready && neighbor_valid)
+            neighbor_id <= neighbor_out;
     end
 end
 
@@ -275,10 +285,12 @@ always_comb begin
         end
 
         READ_NEIGHBOR: begin
-            if(expand_done)
+            if(expand_done || expand_done_reg)
                 next_state = PICK_NEXT;
-            else if(neighbor_valid)
+            else if(neighbor_valid) begin
                 next_state = CHECK_NEIGHBOR;
+                neighbor_ready = 1'b1;
+            end
         end
 
         CHECK_NEIGHBOR: begin
@@ -286,8 +298,14 @@ always_comb begin
                 if (!queue_busy)  begin
                     extended_distance = {1'b0, current_distance} + {1'b0, current_weight_value};
                     if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
-                        next_state = READ_NEIGHBOR;
-                        neighbor_ready = 1'b1;
+                        if (!neighbor_valid) begin
+                            next_state = READ_NEIGHBOR;
+                            neighbor_ready = 1'b0;
+                        end
+                        else begin
+                            next_state = CHECK_NEIGHBOR;
+                            neighbor_ready = 1'b1;
+                        end
                     end
                     else begin
                         write_en = 1'b1;
@@ -306,19 +324,25 @@ always_comb begin
                         next_state = WAIT_NEIGHBOR_ENQUEUE;
                     end
                 end
-                else
-                    next_state = CHECK_NEIGHBOR;  
+                else begin
+                    next_state = CHECK_NEIGHBOR; 
+                end 
             end
             else begin
-                next_state = READ_NEIGHBOR;
-                neighbor_ready = 1'b1;  
+                if (!neighbor_valid) begin
+                    next_state = READ_NEIGHBOR;
+                    neighbor_ready = 1'b0;
+                end
+                else begin
+                    next_state = CHECK_NEIGHBOR;
+                    neighbor_ready = 1'b1;
+                end
             end
         end
 
         WAIT_NEIGHBOR_ENQUEUE: begin
             if (queue_done) begin
                 next_state = READ_NEIGHBOR;
-                neighbor_ready = 1'b1;
             end
         end
 
