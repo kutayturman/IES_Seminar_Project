@@ -27,7 +27,6 @@ module fifo_controller #(
 
 typedef enum logic [2:0] {
     IDLE,
-    ENQUEUE,
     DEQUEUE_START,
     DEQUEUE_UPDATE,
     DONE
@@ -87,22 +86,20 @@ always_ff @(posedge clk or negedge rst_n) begin
                 pending_fifo     <= enq_fifo;
                 pending_vertex   <= enq_vertex;
                 pending_distance <= enq_distance;
+                if (fifos[enq_fifo].valid == 1'b0) begin
+                    fifos[enq_fifo].valid <= 1'b1;
+                    fifos[enq_fifo].tail_vertex <= enq_vertex;
+                    fifos[enq_fifo].head_vertex <= enq_vertex;
+                    fifos[enq_fifo].head_distance <= enq_distance;
+                end
+                else begin // If the FIFO is already valid, we can update the tail vertex and head distance if needed
+                    fifos[enq_fifo].tail_vertex <= enq_vertex;
+                    next_mem[fifos[enq_fifo].tail_vertex].memory_vertex <= enq_vertex;
+                    next_mem[fifos[enq_fifo].tail_vertex].memory_distance <= enq_distance; 
+                end
             end
             else if (deq_valid) begin
                 pending_fifo     <= deq_fifo;
-            end
-        end
-
-        if (current_state == ENQUEUE) begin
-            if (fifos[pending_fifo].valid == 1'b0) begin // If the FIFO is not valid, we can initialize it with the new vertex and distance
-                fifos[pending_fifo].valid <= 1'b1;
-                fifos[pending_fifo].tail_vertex <= pending_vertex;
-                fifos[pending_fifo].head_vertex <= pending_vertex;
-                fifos[pending_fifo].head_distance <= pending_distance;
-            end
-            else begin // If the FIFO is already valid, we can update the tail vertex and head distance if needed
-                fifos[pending_fifo].tail_vertex <= pending_vertex;
-                next_mem[fifos[pending_fifo].tail_vertex] <= temp_pending_mem; // Store the next vertex and distance for the current tail vertex
             end
         end
 
@@ -134,7 +131,7 @@ always_comb begin
     case (current_state)
         IDLE: begin
             if (enq_valid) begin
-                next_state = ENQUEUE;
+                next_state = DONE; // After enqueue, go to DONE
             end
             else if (deq_valid) begin
                 next_state = DEQUEUE_START;
@@ -142,9 +139,6 @@ always_comb begin
             else begin
                 next_state = IDLE;
             end
-        end
-        ENQUEUE: begin
-            next_state = DONE; // After enqueue, go back to IDLE
         end
         DEQUEUE_START: begin
             if (fifos[pending_fifo].valid == 1'b0 || fifos[pending_fifo].head_vertex == fifos[pending_fifo].tail_vertex) begin
