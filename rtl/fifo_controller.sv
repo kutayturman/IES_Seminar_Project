@@ -53,12 +53,11 @@ typedef struct packed {
 } memory_t;
 
 fifo_t fifos [NUM_FIFO];
-memory_t next_mem [NUM_VERTICES]; 
 memory_t temp_next_mem;
-memory_t temp_pending_mem;
 
-assign temp_pending_mem.memory_vertex = pending_vertex;
-assign temp_pending_mem.memory_distance = pending_distance;
+(* ram_style = "block" *)
+logic [DISTANCE_BITS+VERTEX_BITS-1:0] next_mem [NUM_VERTICES];
+
 
 generate
     for (genvar i = 0; i < NUM_FIFO; i++) begin : fifo_gen
@@ -93,8 +92,6 @@ always_ff @(posedge clk or negedge rst_n) begin
                 end
                 else begin // If the FIFO is already valid, we can update the tail vertex and head distance if needed
                     fifos[enq_fifo].tail_vertex <= enq_vertex;
-                    next_mem[fifos[enq_fifo].tail_vertex].memory_vertex <= enq_vertex;
-                    next_mem[fifos[enq_fifo].tail_vertex].memory_distance <= enq_distance; 
                 end
             end
             else if (deq_valid) begin
@@ -104,9 +101,7 @@ always_ff @(posedge clk or negedge rst_n) begin
                         fifos[deq_fifo].valid <= 1'b0; // Mark the FIFO as invalid
                         fifos[deq_fifo].head_vertex <= INVALID; 
                         fifos[deq_fifo].tail_vertex <= INVALID; 
-                    end else begin
-                        temp_next_mem<= next_mem[fifos[deq_fifo].head_vertex]; // Store the next vertex and distance for the current head vertex
-                    end
+                    end 
                 end
             end
         end
@@ -115,6 +110,29 @@ always_ff @(posedge clk or negedge rst_n) begin
                 fifos[pending_fifo].head_vertex <= temp_next_mem.memory_vertex; // Update the head vertex to the new head
                 fifos[pending_fifo].head_distance <= temp_next_mem.memory_distance; // Update the head distance to the new head distance
             end
+        end
+    end
+end
+
+
+// Previously, memory accesses were handled in the same sequential block
+// as the controller logic. This caused Vivado to implement the memory
+// using registers and LUTs instead of BRAM. Moving the memory accesses
+// to a separate synchronous block without an asynchronous reset  allows 
+// Vivado to infer BRAM, significantly reducing resource utilization
+// without adding extra clock cycles. Honestly this was recommended by AI.
+// I could not figure it out myself at first.
+
+always_ff @(posedge clk) begin
+    if (rst_n && current_state == IDLE) begin
+        if (enq_valid) begin
+            if (fifos[enq_fifo].valid)
+                next_mem[fifos[enq_fifo].tail_vertex] <= {enq_distance, enq_vertex};
+        end
+        else if (deq_valid) begin
+            if (fifos[deq_fifo].valid && 
+                fifos[deq_fifo].head_vertex != fifos[deq_fifo].tail_vertex)
+                temp_next_mem <= next_mem[fifos[deq_fifo].head_vertex];
         end
     end
 end
