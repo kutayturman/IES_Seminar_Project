@@ -29,6 +29,11 @@ logic [NUM_FIFO-1:0] head_valid_signal;
 logic [NUM_FIFO*VERTEX_BITS-1:0] head_vertex_signal;
 logic [NUM_FIFO*DISTANCE_BITS-1:0] head_distance_signal;
 
+logic [FIFO_BITS-1:0] selected_fifo_comb;
+logic [VERTEX_BITS-1:0] vertex_out_comb;
+logic [DISTANCE_BITS-1:0] distance_out_comb;
+logic valid_out_comb;
+
 fifo_controller #(
     .NUM_FIFO(NUM_FIFO),
     .FIFO_BITS(FIFO_BITS),
@@ -60,9 +65,25 @@ min_selector #(
     .valid(head_valid_signal),
     .distance(head_distance_signal),
     .vertex_id(head_vertex_signal),
-    .selected_fifo(selected_fifo),
-    .vertex_out(vertex_out),
-    .distance_out(distance_out),
-    .valid_out(valid_out)
+    .selected_fifo(selected_fifo_comb),
+    .vertex_out(vertex_out_comb),
+    .distance_out(distance_out_comb),
+    .valid_out(valid_out_comb)
 );
+
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        selected_fifo <= '0;
+        vertex_out    <= '0;
+        distance_out  <= '0;
+        valid_out     <= 1'b0;
+    end
+    else if (done) begin
+        selected_fifo <= selected_fifo_comb;
+        vertex_out    <= vertex_out_comb;
+        distance_out  <= distance_out_comb;
+        valid_out     <= valid_out_comb;
+    end
+end
+
 endmodule

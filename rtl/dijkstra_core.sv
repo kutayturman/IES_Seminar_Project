@@ -37,6 +37,7 @@ typedef enum logic [3:0] {
     START_EXPANSION,
     READ_NEIGHBOR,
     CHECK_NEIGHBOR,
+    PROCESS_NEIGHBOR,
     WAIT_NEIGHBOR_ENQUEUE,
     ENQUEUE_SOURCE,
     WAIT_SOURCE_ENQUEUE,
@@ -196,6 +197,7 @@ always_ff @(posedge clk or negedge rst_n) begin
         seed_count_reg <= '0;
         expand_done_reg <= 1'b0;
         neighbor_id <= '0;
+        extended_distance <= '0;
     end else begin
         current_state <= next_state;
         if (current_state == IDLE && start) begin
@@ -214,6 +216,9 @@ always_ff @(posedge clk or negedge rst_n) begin
             // output becomes valid after the READ_SEED clock edge.
             vertex_id <= seed_read_vertex;
         end
+        else if (current_state == CHECK_NEIGHBOR)
+            extended_distance <= {1'b0, current_distance}
+                       + {1'b0, current_weight_value};
         else if (current_state == WAIT_SOURCE_ENQUEUE) begin
             if (queue_done && seed_index < seed_count_reg - 1) begin
                 seed_index <= seed_index + 1;
@@ -245,7 +250,6 @@ always_comb begin
     enq_fifo = '0;
     enq_vertex = '0;
     enq_distance = '1;
-    extended_distance = '0;
     neighbor_ready = 1'b0;
 
     case (current_state)
@@ -294,49 +298,44 @@ always_comb begin
         end
 
         CHECK_NEIGHBOR: begin
-            if (!vertex_read.discovered && can_enter_out)begin
-                if (!queue_busy)  begin
-                    extended_distance = {1'b0, current_distance} + {1'b0, current_weight_value};
-                    if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
-                        if (!neighbor_valid) begin
-                            next_state = READ_NEIGHBOR;
-                            neighbor_ready = 1'b0;
-                        end
-                        else begin
-                            next_state = CHECK_NEIGHBOR;
-                            neighbor_ready = 1'b1;
-                        end
-                    end
-                    else begin
-                        write_en = 1'b1;
-                        write_addr = neighbor_id;
-                        vertex_write = '{
-                        discovered: 1'b1,
-                        distance: extended_distance[DISTANCE_BITS-1:0],
-                        parent: vertex_id 
-                    };
-
-                        enq_valid = 1'b1;
-                        enq_fifo = current_weight_id;
-                        enq_vertex   = neighbor_id;
-                        enq_distance = vertex_write.distance;
-
-                        next_state = WAIT_NEIGHBOR_ENQUEUE;
-                    end
-                end
-                else begin
-                    next_state = CHECK_NEIGHBOR; 
-                end 
+            if (!vertex_read.discovered && can_enter_out) begin
+                if (!queue_busy)
+                    next_state = PROCESS_NEIGHBOR;
             end
             else begin
-                if (!neighbor_valid) begin
-                    next_state = READ_NEIGHBOR;
-                    neighbor_ready = 1'b0;
-                end
-                else begin
+                if (neighbor_valid) begin
                     next_state = CHECK_NEIGHBOR;
                     neighbor_ready = 1'b1;
                 end
+                else
+                    next_state = READ_NEIGHBOR;
+            end
+        end
+        PROCESS_NEIGHBOR: begin
+            if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
+                if (neighbor_valid) begin
+                    next_state = CHECK_NEIGHBOR;
+                    neighbor_ready = 1'b1;
+                end
+                else
+                    next_state = READ_NEIGHBOR;
+            end
+            else begin
+                write_en = 1'b1;
+                write_addr = neighbor_id;
+
+                vertex_write = '{
+                    discovered: 1'b1,
+                    distance: extended_distance[DISTANCE_BITS-1:0],
+                    parent: vertex_id
+                };
+
+                enq_valid = 1'b1;
+                enq_fifo = current_weight_id;
+                enq_vertex = neighbor_id;
+                enq_distance = vertex_write.distance;
+
+                next_state = WAIT_NEIGHBOR_ENQUEUE;
             end
         end
 
