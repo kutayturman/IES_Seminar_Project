@@ -26,7 +26,11 @@ module dijkstra_core #(
     input logic [SEED_COUNT_BITS-1:0] seed_count,
     input logic [SEED_BITS-1:0] seed_write_addr,
     input logic [VERTEX_BITS-1:0] seed_write_vertex,
-    output logic done
+    input logic [VERTEX_BITS-1:0] external_vertex_read_addr,
+    output logic done,
+    output logic [DISTANCE_BITS-1:0] vertex_distance,
+    output logic [VERTEX_BITS-1:0] vertex_parent,
+    output logic vertex_discovered
 );
 
 typedef enum logic [3:0] {
@@ -95,6 +99,7 @@ logic [SEED_COUNT_BITS-1:0] seed_count_reg;
 
 logic can_enter_out;
 logic expand_done_reg;
+logic [VERTEX_BITS-1:0] internal_vertex_read_addr;
 logic [VERTEX_BITS-1:0] vertex_read_addr;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
@@ -104,8 +109,12 @@ assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_ST
 assign done = (current_state == DONE);
 assign expand_start = (current_state == START_EXPANSION) && !expand_busy;
 assign seed_read_addr = SEED_BITS'(seed_index);
+assign internal_vertex_read_addr = (neighbor_ready && neighbor_valid) ? neighbor_out : neighbor_id;
+assign vertex_read_addr = (current_state == IDLE) ? external_vertex_read_addr : internal_vertex_read_addr;
+assign vertex_discovered = vertex_read.discovered;
+assign vertex_distance =  vertex_read.distance;
+assign vertex_parent = vertex_read.parent;
 
-assign vertex_read_addr = (neighbor_ready && neighbor_valid) ? neighbor_out : neighbor_id;
 vertex_state #(
     .NUM_VERTICES(NUM_VERTICES),
     .DISTANCE_BITS(DISTANCE_BITS)
@@ -127,7 +136,7 @@ vertex_weight_ram #(
     .write_en(weight_write_en),
     .can_enter_in(can_enter_in),
     .write_addr(weight_write_addr),
-    .read_addr(vertex_read_addr),
+    .read_addr(internal_vertex_read_addr),
     .weight_write_value(weight_write_value),
     .weight_write_id(weight_write_id),
     .weight_read_id(current_weight_id),
