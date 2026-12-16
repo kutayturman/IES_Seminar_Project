@@ -27,7 +27,6 @@ module fifo_controller #(
 
 typedef enum logic [2:0] {
     IDLE,
-    DEQUEUE_START,
     DEQUEUE_UPDATE,
     DONE
 } state_t;
@@ -100,21 +99,17 @@ always_ff @(posedge clk or negedge rst_n) begin
             end
             else if (deq_valid) begin
                 pending_fifo     <= deq_fifo;
-            end
-        end
-
-        if (current_state == DEQUEUE_START) begin
-            if (fifos[pending_fifo].valid != 1'b0) begin
-                if (fifos[pending_fifo].head_vertex == fifos[pending_fifo].tail_vertex) begin // FIFO has one vertex, so after dequeue it will be empty
-                    fifos[pending_fifo].valid <= 1'b0; // Mark the FIFO as invalid
-                    fifos[pending_fifo].head_vertex <= INVALID; 
-                    fifos[pending_fifo].tail_vertex <= INVALID; 
-                end else begin
-                    temp_next_mem<= next_mem[fifos[pending_fifo].head_vertex]; // Store the next vertex and distance for the current head vertex
+                if (fifos[deq_fifo].valid != 1'b0) begin
+                    if (fifos[deq_fifo].head_vertex == fifos[deq_fifo].tail_vertex) begin // FIFO has one vertex, so after dequeue it will be empty
+                        fifos[deq_fifo].valid <= 1'b0; // Mark the FIFO as invalid
+                        fifos[deq_fifo].head_vertex <= INVALID; 
+                        fifos[deq_fifo].tail_vertex <= INVALID; 
+                    end else begin
+                        temp_next_mem<= next_mem[fifos[deq_fifo].head_vertex]; // Store the next vertex and distance for the current head vertex
+                    end
                 end
             end
         end
-
         if (current_state == DEQUEUE_UPDATE) begin
             if (fifos[pending_fifo].valid != 1'b0) begin
                 fifos[pending_fifo].head_vertex <= temp_next_mem.memory_vertex; // Update the head vertex to the new head
@@ -134,18 +129,15 @@ always_comb begin
                 next_state = DONE; // After enqueue, go to DONE
             end
             else if (deq_valid) begin
-                next_state = DEQUEUE_START;
+                if (fifos[deq_fifo].valid == 1'b0 || fifos[deq_fifo].head_vertex == fifos[deq_fifo].tail_vertex) begin
+                    next_state = DONE; // If FIFO has one vertex, after dequeue it will be empty, so go to DONE
+                end
+                else begin
+                    next_state = DEQUEUE_UPDATE; // If FIFO is not empty, go to UPDATE state
+                end
             end
             else begin
                 next_state = IDLE;
-            end
-        end
-        DEQUEUE_START: begin
-            if (fifos[pending_fifo].valid == 1'b0 || fifos[pending_fifo].head_vertex == fifos[pending_fifo].tail_vertex) begin
-                next_state = DONE; // If FIFO has one vertex, after dequeue it will be empty, so go to DONE
-            end
-            else begin
-                next_state = DEQUEUE_UPDATE; // If FIFO is not empty, go to UPDATE state
             end
         end
         DEQUEUE_UPDATE: begin

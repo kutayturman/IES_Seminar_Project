@@ -287,7 +287,7 @@ always_comb begin
         READ_NEIGHBOR: begin
             if(expand_done || expand_done_reg)
                 next_state = PICK_NEXT;
-            else if(neighbor_valid) begin
+            else if (neighbor_valid) begin
                 next_state = CHECK_NEIGHBOR;
                 neighbor_ready = 1'b1;
             end
@@ -342,7 +342,12 @@ always_comb begin
 
         WAIT_NEIGHBOR_ENQUEUE: begin
             if (queue_done) begin
-                next_state = READ_NEIGHBOR;
+                if (neighbor_valid) begin
+                    next_state = CHECK_NEIGHBOR;
+                    neighbor_ready = 1'b1;
+                end
+                else
+                    next_state = READ_NEIGHBOR;
             end
         end
 
