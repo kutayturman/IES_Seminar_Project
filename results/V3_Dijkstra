@@ -1,0 +1,145 @@
+# Dijkstra V3
+
+**Date:** 16 December 2026  
+**Branch:** `dijkstra_v3`  
+**Target FPGA:** Digilent Cmod S7-25 (xc7s25csga225-1), 100 MHz
+
+## 1. Implementation
+
+V2 implements the shortest path search used by MinorMiner and supports node weights, multiple seeds, vertex eligibility masks, 64 bit distances and overflow protection. It took 89,145 cycles to run the captured MinorMiner query.
+
+My goal in V3 was to reduce the number of cycles without introducing parallel neighbor processing yet.
+
+The main changes were:
+
+- Removing unnecessary FSM states during neighbor processing.
+- Overlapping ROM reads with neighbor acceptance.
+- Pipelining neighbor reception and checking.
+- Optimizing FIFO enqueue and dequeue operations.
+- Moving the FIFO link memory from registers and LUTs to BRAM.
+- Overlapping the end of a dequeue operation with the start of the next vertex expansion.
+
+## 2. Timing and BRAM changes
+
+Some of the earlier optimizations caused timing violations. To resolve them, I added a register stage to the queue system and split neighbor checking and neighbor processing into separate states. This also separated the wide distance addition from its subsequent use.
+
+FIFO link storage was initially synthesized using LUTs and registers. Moving its synchronous memory accesses into a separate sequential block without asynchronous reset allowed Vivado to infer BRAM.
+
+The core still processes one neighbor at a time. The goal of V3 was to remove unnecessary sequential overhead and establish a working baseline before adding parallel lanes in V4.
+
+## 3. MinorMiner trace validation
+
+I used the same `v3-varied-cost-query.txt` workload as in V2:
+
+- 1,440 hardware vertices and 15,232 directed adjacency entries.
+- Nine seeds and three non seed entry costs: 1, 16,687,823 and 278,483,455,219,045.
+- All 1,440 vertices are reachable.
+
+The final simulation produced:
+
+```text
+Maximum distance found: 278483471906873
+Reachable vertices: 1440
+Unreachable vertices: 0
+PASS: Checked all 1440 vertices
+Completed after 26768 cycles
+```
+
+All 1,440 vertices passed the real-query testbench. The maximum distance is unchanged from V2.
+
+## 4. Performance
+
+| Implementation / checkpoint | Cycles | Latency |
+|---|---:|---:|
+| MinorMiner CPU (measured median) | — | 139.615 µs |
+| Dijkstra V2 RTL simulation | 89,145 | 891.450 µs |
+| V3 neighbor/ROM optimization | 43,449 | 434.490 µs |
+| V3 FIFO enqueue optimization checkpoint | 29,215 | 292.150 µs |
+| V3.8 after timing fixes | 28,208 | 282.080 µs |
+| **V3.9 final RTL simulation** | **26,768** | **267.680 µs** |
+| Python model, two lanes and four banks, without prefetch | 15,070 | 150.700 µs |
+| Python model, two lanes and four banks, with prefetch | 12,360 | 123.600 µs |
+
+RTL and Python-model latencies assume a 100 MHz clock. The graph, weights and seeds are resident before the search starts; the RTL cycle count includes query-state initialization but does not include external loading or reading back all results.
+
+V3 reduced the original V2 cycle count by 62,377 cycles (69.97%), making the search 3.33 times faster than V2 at the same assumed clock frequency.
+
+The optimized RTL still takes approximately 1.92 times as long as the recorded CPU search. At 100 MHz, the cycle count must be reduced to at most 13,961 cycles to be faster than the recorded CPU cycle count.
+
+### Final FSM profiling
+
+| State ID | State | Cycles |
+|---:|---|---:|
+| 0 | `IDLE` | 1 |
+| 1 | `CLEAR_STATE` | 1,440 |
+| 2 | `READ_SEED` | 9 |
+| 3 | `SEED_SOURCE` | 9 |
+| 4 | `READ_NEIGHBOR` | 2,880 |
+| 5 | `CHECK_NEIGHBOR` | 15,232 |
+| 6 | `PROCESS_NEIGHBOR` | 1,431 |
+| 7 | `WAIT_NEIGHBOR_ENQUEUE` | 1,431 |
+| 8 | `ENQUEUE_SOURCE` | 9 |
+| 9 | `WAIT_SOURCE_ENQUEUE` | 9 |
+| 10 | `PICK_NEXT` | 1,441 |
+| 11 | `WAIT_DEQUEUE` | 2,876 |
+| 12 | `DONE` | 0 |
+| 13 | Unused counter index | 0 |
+| **Total** | | **26,768** |
+
+The state labels follow the V3 FSM after removing the separate `START_EXPANSION` state, as indicated by the reported state-count sequence. The final source revision should be used to confirm the numeric mapping if it changes.
+
+The engine now spends exactly one `CHECK_NEIGHBOR` cycle per adjacency entry. This state accounts for 56.9% of the total cycle count. Neighbor checking alone would take 152.32 µs at 100 MHz, so eliminating control overhead alone cannot meet the CPU target. Parallel neighbor processing is necessary if we retain the 100 MHz target and scan all adjacency entries.
+
+## 5. Synthesis results
+
+The final core was synthesized with a 10 ns clock constraint.
+
+| Resource | V3.8 | V3.9 | Available | V3.9 utilization |
+|---|---:|---:|---:|---:|
+| Slice LUTs | 1,220 | 1,215 | 14,600 | 8.32% |
+| Slice registers | 639 | 640 | 29,200 | 2.19% |
+| Block RAM tiles | 22 | 22 | 45 | 48.89% |
+| Bonded IOBs | 204 | 204 | 150 | 136.00% |
+| BUFGCTRL | 1 | 1 | 32 | 3.13% |
+
+Final module-level BRAM use:
+
+| Module | BRAM tiles |
+|---|---:|
+| Neighbor expander | 6 |
+| Queue system | 4.5 |
+| Vertex state RAM | 5.5 |
+| Vertex weight RAM | 5 |
+| Other core storage | 1 |
+| **Total** | **22** |
+
+The BRAM and logic utilization leave room for architectural changes in V4. The IOB count exceeds the physical pin count because the core was synthesized directly as the top module with its full interface. A board wrapper is needed before physical implementation.
+
+### Timing
+
+| Metric | V3 |
+|---|---:|---:|
+| Setup WNS | +0.847 ns |
+| Setup TNS | 0.000 ns |
+| Hold WHS | +0.132 ns |
+| Hold THS | 0.000 ns |
+| Pulse-width WNS | +4.500 ns |
+| Failing setup / hold / pulse-width endpoints |  0 / 0 / 0 |
+
+These are post synthesis results, not post route timing or physical board measurements. 
+
+## 6. Next steps
+
+V3 establishes the optimized sequential baseline for V4. The next steps are:
+
+- **V4.0:** Divide the vertex memory into four banks and verify its functionality.
+- **V4.1:** Add two neighbor-processing lanes and handle bank and queue conflicts.
+- **V4.2:** Add speculative adjacency prefetching and check that a prefetched vertex is still the correct next vertex.
+- Repeat the reference tests and measure cycles, resources and timing after each change.
+- Implement a board wrapper, run place and route, validate the engine on the FPGA and compare equivalent CPU and FPGA workloads.
+
+The objective is to improve on the V3.9 result of 26,768 cycles and close the remaining gap to the CPU, while preserving the same search results.
+
+## 7. AI usage
+
+AI was used to review proposed optimizations, brainstorm about how to handle timing and utilization violations, come up with places to optimize, and format this README. It really helped me out in handling the register and LUT violations. Also it rewrote my sentences in a more professional manner within this report.
