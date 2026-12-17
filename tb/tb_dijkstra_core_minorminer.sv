@@ -49,6 +49,11 @@ module tb_dijkstra_core_minorminer;
     logic vertex_eligible [0:NUM_VERTICES-1];
     logic [WEIGHT_ID_BITS-1:0] weight_ids [0:NUM_VERTICES - 1];
 
+    logic [VERTEX_BITS-1:0] external_vertex_read_addr;
+    logic [DISTANCE_BITS-1:0] vertex_distance;
+    logic [VERTEX_BITS-1:0] vertex_parent;
+    logic vertex_discovered;
+
     localparam int NUM_STATES = 14;
     int unsigned state_cycles [0:NUM_STATES-1];
 
@@ -76,7 +81,11 @@ module tb_dijkstra_core_minorminer;
         .weight_write_addr(weight_write_addr),
         .weight_write_value(weight_write_value),
         .weight_write_id(weight_write_id),
-        .done(done)
+        .external_vertex_read_addr(external_vertex_read_addr),
+        .done(done),
+        .vertex_distance(vertex_distance),
+        .vertex_parent(vertex_parent),
+        .vertex_discovered(vertex_discovered)
     );
 
     function automatic bit is_seed(input int vertex);
@@ -114,7 +123,12 @@ module tb_dijkstra_core_minorminer;
         max_distance = 0;
 
         for (int v = 0; v < NUM_VERTICES; v++) begin
-            actual = dut.vertex_state_ram.vertex_state[v];
+            external_vertex_read_addr = VERTEX_BITS'(v);
+            @(negedge clk);
+
+            actual.discovered = vertex_discovered;
+            actual.distance   = vertex_distance;
+            actual.parent     = vertex_parent;
 
             if (expected_distance[v] == INFINITE_DISTANCE) begin
                 if (actual !== {1'b0, INFINITE_DISTANCE, NO_PARENT})
@@ -197,16 +211,16 @@ module tb_dijkstra_core_minorminer;
         start_cycle_counter = 1'b0;
 
         @(negedge clk);
-        check_results();
-
-        $display("PASS: Checked all %0d vertices", NUM_VERTICES);
-
         $display("Completed after %0d cycles", cycle_counter);
-
         print_profiling();
 
         wait (done === 1'b0);
-            $finish;
+        @(negedge clk);
+
+        check_results();
+        $display("PASS: Checked all %0d vertices", NUM_VERTICES);
+
+        $finish;
     end
 
 
