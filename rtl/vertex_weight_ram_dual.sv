@@ -3,7 +3,7 @@ module vertex_weight_ram_dual #(
     parameter int WEIGHT_ID_BITS = 2,
     parameter int NUM_BANKS = 4,
     parameter int NUM_LANES = 2,
-    parameter int WEIGHT_VALUE_BITS = 32,
+    parameter int WEIGHT_VALUE_BITS = 64,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int BANK_BITS = $clog2(NUM_BANKS),
     localparam int ROW_BITS = VERTEX_BITS - BANK_BITS,
