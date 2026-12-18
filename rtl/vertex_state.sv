@@ -1,6 +1,6 @@
 module vertex_state #(
     parameter int NUM_VERTICES = 1440,
-    parameter int DISTANCE_BITS = 32,
+    parameter int DISTANCE_BITS = 64,
     parameter int NUM_BANKS = 4,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int STATE_BITS = 1 + DISTANCE_BITS + VERTEX_BITS,
