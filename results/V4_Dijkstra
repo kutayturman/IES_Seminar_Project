@@ -1,0 +1,27 @@
+# Dijkstra V4
+
+**Date:** 19 December 2026  
+**Branch:** `dijkstra_v4`
+
+V4 adds configurable neighbor lanes and memory banks. Neighbors can be read in parallel; queue insertion still handles one neighbor at a time.
+
+## Latest simulation results
+
+Same captured MinorMiner query: 1,440 vertices and nine seeds.
+
+| Lanes | Banks | Total cycles | READ_NEIGHBOR | CHECK_NEIGHBOR | Result |
+|---:|---:|---:|---:|---:|---|
+| 2 | 4 | 36,648 | 18,361 | 9,631 | PASS: all 1,440 vertices |
+| 4 | 8 | 27,145 | 12,886 | 5,603 | PASS: all 1,440 vertices |
+| 16 | 32 | 17,080 | 5,553 | 2,871 | PASS: all 1,440 vertices |
+
+Every run reported 1,440 reachable vertices, zero unreachable vertices, and a maximum distance of **278483471906873**.
+
+The V3 baseline took **26,768 cycles**. The 16-lane configuration uses **36.2% fewer cycles**.
+
+## Next focus
+
+- Reduce the extra cycles between reading and checking neighbors, especially when neighbors are already discovered or cannot be entered.
+- Rerun these configurations after changes and compare correctness and cycle counts.
+- Check synthesis resource use and timing for practical configurations.
+- Then implement the planned adjacency prefetching.
