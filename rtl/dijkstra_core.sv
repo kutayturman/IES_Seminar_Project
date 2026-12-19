@@ -124,6 +124,10 @@ logic move_to_check;
 logic found_neighbor;
 logic [NUM_LANES-1:0] found_lane;
 logic [NUM_LANES-1:0] selected_lane; 
+logic [NUM_LANES-1:0] candidate_lanes;
+logic [NUM_LANES-1:0] remaining_candidates;
+logic [NUM_LANES-1:0] lane_discovered;
+logic [NUM_LANES-1:0] lane_can_enter;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
@@ -278,6 +282,10 @@ always_ff @(posedge clk or negedge rst_n) begin
             vertex_id <= seed_read_vertex;
         end
         else if (current_state == READ_NEIGHBOR) begin
+            if(move_to_check && !(|candidate_lanes)) begin
+                batch_lanes <= '0;
+                lane_read_issued <= '0;
+            end
             for (int lane = 0; lane < NUM_LANES; lane++) begin
                 if (neighbor_valid[lane] && neighbor_ready[lane]) begin
                     lane_read_issued[lane] <= 1'b1;
@@ -311,7 +319,12 @@ always_ff @(posedge clk or negedge rst_n) begin
         end
         else if (current_state == WAIT_NEIGHBOR_ENQUEUE) begin
             if(queue_done)
-                batch_lanes[selected_lane] <= '0;
+                if(next_state == READ_NEIGHBOR) begin
+                    batch_lanes <= '0;
+                    lane_read_issued <= '0;
+                end
+                else
+                    batch_lanes[selected_lane] <= '0;
         end
         else if (current_state == PROCESS_NEIGHBOR) begin
             if (extended_distance[selected_lane] >= {1'b0, INFINITE_DISTANCE})
@@ -346,14 +359,33 @@ always_comb begin
     found_neighbor = 1'b0;
     found_lane = '0;
 
-    for (int i = 0; i < NUM_LANES; i++) begin
-        write_valid_state[i] = 1'b0;
-        write_addr[i] = clear_addr;
-        vertex_write[i] = vertex_init;
-        neighbor_ready[i] = 1'b0;
-        read_valid_weight[i] = 1'b0;
-        read_valid_state[i] = 1'b0;
+    for (int lane = 0; lane < NUM_LANES; lane++) begin
+        write_valid_state[lane] = 1'b0;
+        write_addr[lane] = clear_addr;
+        vertex_write[lane] = vertex_init;
+        neighbor_ready[lane] = 1'b0;
+        read_valid_weight[lane] = 1'b0;
+        read_valid_state[lane] = 1'b0;
+        
+        // Start with the saved results.
+        lane_discovered[lane] = vertex_reg[lane].discovered;
+        lane_can_enter[lane] = can_enter_reg[lane];
+
+        // Use newly returned RAM data when available.
+        if (read_data_valid_state[lane])
+            lane_discovered[lane] = vertex_read[lane].discovered;
+
+        if (read_data_valid_weight[lane])
+            lane_can_enter[lane] = can_enter_out[lane];
+
+        // Decide whether this lane needs processing.
+        candidate_lanes[lane] = batch_lanes[lane] &&
+                                !lane_discovered[lane] &&
+                                lane_can_enter[lane];
     end
+
+    remaining_candidates = candidate_lanes;
+    remaining_candidates[selected_lane] = 1'b0;
 
     case (current_state)
 
@@ -392,8 +424,10 @@ always_comb begin
         end
 
         READ_NEIGHBOR: begin
-            if (move_to_check)
-                next_state = CHECK_NEIGHBOR;
+            if (move_to_check) begin
+                if(|candidate_lanes)
+                    next_state = CHECK_NEIGHBOR;
+            end
             else if((expand_done || expand_done_reg) && (batch_lanes == 0))
                 next_state = PICK_NEXT;
             else begin
@@ -411,7 +445,7 @@ always_comb begin
 
         CHECK_NEIGHBOR: begin
             for(int lane = 0; lane < NUM_LANES; lane++) begin
-                if ((batch_lanes[lane]) && (!vertex_reg[lane].discovered) && (can_enter_reg[lane]) && !found_neighbor) begin
+                if (candidate_lanes[lane] && !found_neighbor) begin
                     found_neighbor = 1'b1;
                     found_lane = lane;
                     if (!queue_busy)
@@ -446,8 +480,12 @@ always_comb begin
         end
 
         WAIT_NEIGHBOR_ENQUEUE: begin
-            if (queue_done) 
-                next_state = CHECK_NEIGHBOR;
+            if (queue_done) begin
+                if(|remaining_candidates)
+                    next_state = CHECK_NEIGHBOR;
+                else
+                    next_state = READ_NEIGHBOR;
+            end
         end
 
         ENQUEUE_SOURCE: begin
