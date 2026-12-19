@@ -8,6 +8,8 @@ module dijkstra_core #(
     parameter int WEIGHT_VALUE_BITS = 64,
     parameter int WEIGHT_ID_BITS = 2,
     parameter int NUM_FIFO = 4,
+    parameter int NUM_LANES = 2,
+    parameter int NUM_BANKS = 4,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int FIFO_BITS = $clog2(NUM_FIFO),
     localparam int SEED_BITS = $clog2(MAX_SEEDS),
@@ -26,11 +28,11 @@ module dijkstra_core #(
     input logic [SEED_COUNT_BITS-1:0] seed_count,
     input logic [SEED_BITS-1:0] seed_write_addr,
     input logic [VERTEX_BITS-1:0] seed_write_vertex,
-    input logic [VERTEX_BITS-1:0] external_vertex_read_addr,
+    input logic [NUM_LANES-1:0][VERTEX_BITS-1:0] external_vertex_read_addr,
     output logic done,
-    output logic [DISTANCE_BITS-1:0] vertex_distance,
-    output logic [VERTEX_BITS-1:0] vertex_parent,
-    output logic vertex_discovered
+    output logic [NUM_LANES-1:0][DISTANCE_BITS-1:0] vertex_distance,
+    output logic [NUM_LANES-1:0][VERTEX_BITS-1:0] vertex_parent,
+    output logic [NUM_LANES-1:0] vertex_discovered
 );
 
 typedef enum logic [3:0] {
@@ -59,19 +61,18 @@ state_t current_state, next_state;
 
 localparam longint INFINITE_DISTANCE = 64'h7FFFFFFFFFFFFFFF;
 
-logic write_en;
 logic init_done;
-logic [VERTEX_BITS-1:0] write_addr;
-vertex_state_t vertex_write;
-vertex_state_t vertex_read;
+logic [NUM_LANES-1:0][VERTEX_BITS-1:0] write_addr;
+vertex_state_t [NUM_LANES-1:0] vertex_write;
+vertex_state_t [NUM_LANES-1:0] vertex_read;
 
 logic [VERTEX_BITS-1:0] vertex_id;
 logic [VERTEX_BITS-1:0] clear_addr;
 logic [DISTANCE_BITS-1:0] current_distance;
-logic [DISTANCE_BITS:0] extended_distance;
+logic [NUM_LANES-1:0][DISTANCE_BITS:0] extended_distance;
 
-logic [VERTEX_BITS-1:0] neighbor_out;
-logic [VERTEX_BITS-1:0] neighbor_id;
+logic [NUM_LANES-1:0][VERTEX_BITS-1:0] neighbor_out;
+logic [NUM_LANES-1:0][VERTEX_BITS-1:0] neighbor_id;
 
 logic enq_valid;
 logic [FIFO_BITS-1:0] enq_fifo;
@@ -85,21 +86,44 @@ logic [VERTEX_BITS-1:0] vertex_out;
 logic [DISTANCE_BITS-1:0] distance_out;
 logic valid_out;
 
-logic [WEIGHT_VALUE_BITS-1:0] current_weight_value;
-logic [WEIGHT_ID_BITS-1:0] current_weight_id;
+logic [NUM_LANES-1:0][WEIGHT_VALUE_BITS-1:0] current_weight_value;
+logic [NUM_LANES-1:0][WEIGHT_ID_BITS-1:0] current_weight_id;
 
 logic expand_start, expand_busy, expand_done;
-logic neighbor_valid, neighbor_ready;
+logic [NUM_LANES-1:0] neighbor_valid, neighbor_ready;
 
 logic [SEED_BITS-1:0] seed_read_addr;
 logic [VERTEX_BITS-1:0] seed_read_vertex;
 logic [SEED_COUNT_BITS-1:0] seed_index;
 logic [SEED_COUNT_BITS-1:0] seed_count_reg;
 
-logic can_enter_out;
+logic [NUM_LANES-1:0] can_enter_out;
 logic expand_done_reg;
-logic [VERTEX_BITS-1:0] internal_vertex_read_addr;
-logic [VERTEX_BITS-1:0] vertex_read_addr;
+logic [NUM_LANES-1:0][VERTEX_BITS-1:0] internal_vertex_read_addr;
+logic [NUM_LANES-1:0][VERTEX_BITS-1:0] vertex_read_addr;
+
+logic [NUM_LANES-1:0] write_valid_state;
+logic [NUM_LANES-1:0] read_valid_state;
+logic [NUM_LANES-1:0] read_ready_state;
+logic [NUM_LANES-1:0] read_data_valid_state;
+logic [NUM_LANES-1:0] write_ready_state;
+
+logic [NUM_LANES-1:0] read_valid_weight;
+logic [NUM_LANES-1:0] read_ready_weight;
+logic [NUM_LANES-1:0] read_data_valid_weight;
+
+logic [NUM_LANES-1:0] lane_read_issued;
+logic [NUM_LANES-1:0] batch_lanes;
+
+vertex_state_t [NUM_LANES-1:0] vertex_reg;
+logic [NUM_LANES-1:0][WEIGHT_VALUE_BITS-1:0] weight_value_reg;
+logic [NUM_LANES-1:0][WEIGHT_ID_BITS-1:0] weight_id_reg;
+logic [NUM_LANES-1:0] can_enter_reg;
+
+logic move_to_check;
+logic found_neighbor;
+logic [NUM_LANES-1:0] found_lane;
+logic [NUM_LANES-1:0] selected_lane; 
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
@@ -108,28 +132,34 @@ assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_ST
 assign done = (current_state == DONE);
 assign expand_start = (current_state == WAIT_DEQUEUE) && !expand_busy;
 assign seed_read_addr = SEED_BITS'(seed_index);
-assign internal_vertex_read_addr = (neighbor_ready && neighbor_valid) ? neighbor_out : neighbor_id;
-assign vertex_read_addr = (current_state == IDLE) ? external_vertex_read_addr : internal_vertex_read_addr;
-assign vertex_discovered = vertex_read.discovered;
-assign vertex_distance =  vertex_read.distance;
-assign vertex_parent = vertex_read.parent;
 
-vertex_state #(
+//Have all the lanes in this batch had their read requests accepted? If so move to CHECK_NEIGHBOR
+assign move_to_check = ((|batch_lanes) && ((lane_read_issued & batch_lanes) == batch_lanes));
+
+vertex_state_dual #(
     .NUM_VERTICES(NUM_VERTICES),
-    .DISTANCE_BITS(DISTANCE_BITS)
+    .DISTANCE_BITS(DISTANCE_BITS),
+    .NUM_BANKS(NUM_BANKS),
+    .NUM_LANES(NUM_LANES)
 ) vertex_state_ram (
     .clk(clk),
-    .write_en(write_en),
+    .write_valid(write_valid_state),
     .write_addr(write_addr),
     .read_addr(vertex_read_addr),
+    .read_valid(read_valid_state),
     .vertex_write(vertex_write),
-    .vertex_read(vertex_read)
+    .read_ready(read_ready_state),
+    .read_data_valid(read_data_valid_state),
+    .vertex_read(vertex_read),
+    .write_ready(write_ready_state)
 );
 
-vertex_weight_ram #(
+vertex_weight_ram_dual #(
     .NUM_VERTICES(NUM_VERTICES),
     .WEIGHT_VALUE_BITS(WEIGHT_VALUE_BITS),
-    .WEIGHT_ID_BITS(WEIGHT_ID_BITS)
+    .WEIGHT_ID_BITS(WEIGHT_ID_BITS),
+    .NUM_BANKS(NUM_BANKS),
+    .NUM_LANES(NUM_LANES)
 ) weight_ram (
     .clk(clk),
     .write_en(weight_write_en),
@@ -138,9 +168,12 @@ vertex_weight_ram #(
     .read_addr(internal_vertex_read_addr),
     .weight_write_value(weight_write_value),
     .weight_write_id(weight_write_id),
+    .read_valid(read_valid_weight),
     .weight_read_id(current_weight_id),
     .weight_read_value(current_weight_value),
-    .can_enter_out(can_enter_out)
+    .can_enter_out(can_enter_out),
+    .read_ready(read_ready_weight),
+    .read_data_valid(read_data_valid_weight)
 );
 
 seed_ram #(
@@ -179,9 +212,10 @@ queue_system #(
     .valid_out(valid_out)
 );
 
-neighbor_expander #(
+neighbor_expander_dual #(
     .NUM_VERTICES(NUM_VERTICES),
     .MAX_DEGREE(MAX_DEGREE),
+    .NUM_LANES(NUM_LANES),
     .ADJ_FILE(ADJ_FILE),
     .DEGREE_FILE(DEGREE_FILE)
 ) expander (
@@ -196,6 +230,20 @@ neighbor_expander #(
     .neighbor_out(neighbor_out)
 );
 
+generate
+    for (genvar lane=0; lane < NUM_LANES; lane++) begin
+        assign internal_vertex_read_addr[lane] = read_valid_weight[lane] ?
+            neighbor_out[lane] : neighbor_id[lane];
+        assign vertex_read_addr[lane] = (current_state == IDLE) ? 
+            external_vertex_read_addr[lane] : internal_vertex_read_addr[lane];
+        
+        assign vertex_discovered[lane] = vertex_read[lane].discovered;
+        assign vertex_distance[lane] =  vertex_read[lane].distance;
+        assign vertex_parent[lane] = vertex_read[lane].parent;
+    end
+
+endgenerate
+
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         current_state <= IDLE;
@@ -204,9 +252,14 @@ always_ff @(posedge clk or negedge rst_n) begin
         seed_index <= '0;
         seed_count_reg <= '0;
         expand_done_reg <= 1'b0;
-        neighbor_id <= '0;
-        extended_distance <= '0;
-    end else begin
+        batch_lanes <= '0;
+        for (int i = 0; i < NUM_LANES; i++) begin
+            neighbor_id[i] <= '0;
+            lane_read_issued[i] <= 1'b0;
+            extended_distance[i] <= '0;
+        end
+    end 
+    else begin
         current_state <= next_state;
         if (current_state == IDLE && start) begin
             clear_addr <= '0;
@@ -224,9 +277,46 @@ always_ff @(posedge clk or negedge rst_n) begin
             // output becomes valid after the READ_SEED clock edge.
             vertex_id <= seed_read_vertex;
         end
-        else if (current_state == CHECK_NEIGHBOR)
-            extended_distance <= {1'b0, current_distance}
-                       + {1'b0, current_weight_value};
+        else if (current_state == READ_NEIGHBOR) begin
+            for (int lane = 0; lane < NUM_LANES; lane++) begin
+                if (neighbor_valid[lane] && neighbor_ready[lane]) begin
+                    lane_read_issued[lane] <= 1'b1;
+                    neighbor_id[lane] <= neighbor_out[lane];
+                end
+                if(read_data_valid_state[lane])
+                    vertex_reg[lane] <= vertex_read[lane];
+                if(read_data_valid_weight[lane]) begin
+                    weight_value_reg[lane] <= current_weight_value[lane];
+                    weight_id_reg[lane] <= current_weight_id[lane];
+                    can_enter_reg[lane] <= can_enter_out[lane];
+                end
+            end
+            //If we have bot recorded the current batch, and at least one 
+            //lane offers a neighbor, remember which lanes offer neighbors.
+            if (batch_lanes == 0 && (|neighbor_valid))
+                batch_lanes <= neighbor_valid;
+        end
+        else if (current_state == CHECK_NEIGHBOR) begin
+            for (int lane = 0; lane < NUM_LANES; lane++) begin
+                if (batch_lanes[lane])
+                    extended_distance[lane] <=
+                        {1'b0, current_distance} +
+                        {1'b0, weight_value_reg[lane]};
+            end
+            if (next_state == READ_NEIGHBOR) begin
+                batch_lanes <= '0;
+                lane_read_issued <= '0;
+            end
+            selected_lane <= found_lane;
+        end
+        else if (current_state == WAIT_NEIGHBOR_ENQUEUE) begin
+            if(queue_done)
+                batch_lanes[selected_lane] <= '0;
+        end
+        else if (current_state == PROCESS_NEIGHBOR) begin
+            if (extended_distance[selected_lane] >= {1'b0, INFINITE_DISTANCE})
+                batch_lanes[selected_lane] <= 1'b0;
+        end
         else if (current_state == WAIT_SOURCE_ENQUEUE) begin
             if (queue_done && seed_index < seed_count_reg - 1) begin
                 seed_index <= seed_index + 1;
@@ -242,27 +332,33 @@ always_ff @(posedge clk or negedge rst_n) begin
             expand_done_reg <= 1'b1;
         if(expand_start)
             expand_done_reg <= 1'b0;
-
-        if(neighbor_ready && neighbor_valid)
-            neighbor_id <= neighbor_out;
     end
 end
 
 always_comb begin
     next_state = current_state;
-    write_addr = clear_addr;
-    vertex_write = vertex_init;
-    write_en = 1'b0;
+
     enq_valid = 1'b0; 
     deq_valid = 1'b0;
     enq_fifo = '0;
     enq_vertex = '0;
     enq_distance = '1;
-    neighbor_ready = 1'b0;
+    found_neighbor = 1'b0;
+    found_lane = '0;
+
+    for (int i = 0; i < NUM_LANES; i++) begin
+        write_valid_state[i] = 1'b0;
+        write_addr[i] = clear_addr;
+        vertex_write[i] = vertex_init;
+        neighbor_ready[i] = 1'b0;
+        read_valid_weight[i] = 1'b0;
+        read_valid_state[i] = 1'b0;
+    end
 
     case (current_state)
 
         IDLE: begin
+            read_valid_state[0] = 1'b1;
             if (start) begin
                 next_state = CLEAR_STATE;
             end
@@ -272,7 +368,9 @@ always_comb begin
         end
 
         CLEAR_STATE: begin
-            write_en = 1'b1;
+            // Clear one vertex per cycle using lane 0.
+            // clear_addr advances by one; other write lanes stay disabled.
+            write_valid_state[0] = 1'b1;
             if (init_done)
                 next_state = READ_SEED;
             else
@@ -284,73 +382,72 @@ always_comb begin
         end
 
         SEED_SOURCE: begin
-            write_en = 1'b1;
-            write_addr = seed_read_vertex;
-            vertex_write = vertex_seed;
+            // The seed RAM supplies one seed at a time,
+            // so only one lane is needed to initialize its state.
+            write_valid_state[0] = 1'b1;
+            write_addr[0] = seed_read_vertex;
+            vertex_write[0] = vertex_seed;
 
             next_state = ENQUEUE_SOURCE;
         end
 
         READ_NEIGHBOR: begin
-            if(expand_done || expand_done_reg)
-                next_state = PICK_NEXT;
-            else if (neighbor_valid) begin
+            if (move_to_check)
                 next_state = CHECK_NEIGHBOR;
-                neighbor_ready = 1'b1;
+            else if((expand_done || expand_done_reg) && (batch_lanes == 0))
+                next_state = PICK_NEXT;
+            else begin
+                for(int lane = 0; lane < NUM_LANES; lane++) begin
+                    if (neighbor_valid[lane] && !lane_read_issued[lane]) begin
+                        read_valid_state[lane] = 1'b1;
+                        read_valid_weight[lane] = 1'b1;
+                    end
+                    if (read_ready_weight[lane] && read_ready_state[lane]) begin
+                        neighbor_ready[lane] = 1'b1;
+                    end
+                end
             end
         end
 
         CHECK_NEIGHBOR: begin
-            if (!vertex_read.discovered && can_enter_out) begin
-                if (!queue_busy)
-                    next_state = PROCESS_NEIGHBOR;
-            end
-            else begin
-                if (neighbor_valid) begin
-                    next_state = CHECK_NEIGHBOR;
-                    neighbor_ready = 1'b1;
+            for(int lane = 0; lane < NUM_LANES; lane++) begin
+                if ((batch_lanes[lane]) && (!vertex_reg[lane].discovered) && (can_enter_reg[lane]) && !found_neighbor) begin
+                    found_neighbor = 1'b1;
+                    found_lane = lane;
+                    if (!queue_busy)
+                        next_state = PROCESS_NEIGHBOR;
                 end
-                else
-                    next_state = READ_NEIGHBOR;
+            end
+            if(!found_neighbor) begin
+                next_state = READ_NEIGHBOR;
             end
         end
         PROCESS_NEIGHBOR: begin
-            if (extended_distance >= {1'b0, INFINITE_DISTANCE}) begin
-                if (neighbor_valid) begin
-                    next_state = CHECK_NEIGHBOR;
-                    neighbor_ready = 1'b1;
-                end
-                else
-                    next_state = READ_NEIGHBOR;
+            if (extended_distance[selected_lane] >= {1'b0, INFINITE_DISTANCE}) begin
+                next_state = CHECK_NEIGHBOR;
             end
             else begin
-                write_en = 1'b1;
-                write_addr = neighbor_id;
+                write_valid_state[selected_lane] = 1'b1;
+                write_addr[selected_lane] = neighbor_id[selected_lane];
 
-                vertex_write = '{
+                vertex_write[selected_lane] = '{
                     discovered: 1'b1,
-                    distance: extended_distance[DISTANCE_BITS-1:0],
+                    distance: extended_distance[selected_lane][DISTANCE_BITS-1:0],
                     parent: vertex_id
                 };
 
                 enq_valid = 1'b1;
-                enq_fifo = current_weight_id;
-                enq_vertex = neighbor_id;
-                enq_distance = vertex_write.distance;
+                enq_fifo = weight_id_reg[selected_lane];
+                enq_vertex = neighbor_id[selected_lane];
+                enq_distance = vertex_write[selected_lane].distance;
 
                 next_state = WAIT_NEIGHBOR_ENQUEUE;
             end
         end
 
         WAIT_NEIGHBOR_ENQUEUE: begin
-            if (queue_done) begin
-                if (neighbor_valid) begin
-                    next_state = CHECK_NEIGHBOR;
-                    neighbor_ready = 1'b1;
-                end
-                else
-                    next_state = READ_NEIGHBOR;
-            end
+            if (queue_done) 
+                next_state = CHECK_NEIGHBOR;
         end
 
         ENQUEUE_SOURCE: begin
