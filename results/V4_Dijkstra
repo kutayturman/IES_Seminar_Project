@@ -5,7 +5,7 @@
 
 V4 adds configurable neighbor lanes and memory banks. Neighbors can be read in parallel; queue insertion still handles one neighbor at a time.
 
-## Latest simulation results
+## Initial simulation results
 
 Same captured MinorMiner query: 1,440 vertices and nine seeds.
 
@@ -19,9 +19,20 @@ Every run reported 1,440 reachable vertices, zero unreachable vertices, and a ma
 
 The V3 baseline took **26,768 cycles**. The 16-lane configuration uses **36.2% fewer cycles**.
 
+## Update: 20 December 2026
+
+Skipped unnecessary batch checks and overlapped empty batches with the next reads. Registered the degree and precomputed ROM addresses to improve timing.
+
+| Lanes | Banks | Total cycles | READ_NEIGHBOR | CHECK_NEIGHBOR | Setup WNS |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 4 | 21,011 | 10,924 | 1,431 | +0.821 ns |
+| 4 | 8 | 19,482 | 9,395 | 1,431 | -2.253 ns |
+
+Both configurations passed 1440 vertices. Timing is post synthesis with a 10 ns constraint; the 4 lane configuration still fails setup timing.
+
 ## Next focus
 
-- Reduce the extra cycles between reading and checking neighbors, especially when neighbors are already discovered or cannot be entered.
+- Close setup timing for four lanes and eight banks.
 - Rerun these configurations after changes and compare correctness and cycle counts.
 - Check synthesis resource use and timing for practical configurations.
 - Then implement the planned adjacency prefetching.
