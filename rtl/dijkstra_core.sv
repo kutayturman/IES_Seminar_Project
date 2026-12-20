@@ -8,8 +8,8 @@ module dijkstra_core #(
     parameter int WEIGHT_VALUE_BITS = 64,
     parameter int WEIGHT_ID_BITS = 2,
     parameter int NUM_FIFO = 4,
-    parameter int NUM_LANES = 2,
-    parameter int NUM_BANKS = 4,
+    parameter int NUM_LANES = 4,
+    parameter int NUM_BANKS = 8,
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES),
     localparam int FIFO_BITS = $clog2(NUM_FIFO),
     localparam int SEED_BITS = $clog2(MAX_SEEDS),
@@ -128,6 +128,8 @@ logic [NUM_LANES-1:0] candidate_lanes;
 logic [NUM_LANES-1:0] remaining_candidates;
 logic [NUM_LANES-1:0] lane_discovered;
 logic [NUM_LANES-1:0] lane_can_enter;
+logic discard_batch;
+logic [NUM_LANES-1:0] accepted_lanes;
 
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
@@ -139,6 +141,13 @@ assign seed_read_addr = SEED_BITS'(seed_index);
 
 //Have all the lanes in this batch had their read requests accepted? If so move to CHECK_NEIGHBOR
 assign move_to_check = ((|batch_lanes) && ((lane_read_issued & batch_lanes) == batch_lanes));
+
+//Have we finished the batch reads and found nothing that needs processing?
+assign discard_batch = (current_state == READ_NEIGHBOR) &&
+                       move_to_check &&
+                       !(|candidate_lanes);
+
+assign accepted_lanes = neighbor_valid & neighbor_ready;
 
 vertex_state_dual #(
     .NUM_VERTICES(NUM_VERTICES),
@@ -236,7 +245,7 @@ neighbor_expander_dual #(
 
 generate
     for (genvar lane=0; lane < NUM_LANES; lane++) begin
-        assign internal_vertex_read_addr[lane] = read_valid_weight[lane] ?
+        assign internal_vertex_read_addr[lane] = (current_state == READ_NEIGHBOR) ?
             neighbor_out[lane] : neighbor_id[lane];
         assign vertex_read_addr[lane] = (current_state == IDLE) ? 
             external_vertex_read_addr[lane] : internal_vertex_read_addr[lane];
@@ -282,13 +291,17 @@ always_ff @(posedge clk or negedge rst_n) begin
             vertex_id <= seed_read_vertex;
         end
         else if (current_state == READ_NEIGHBOR) begin
-            if(move_to_check && !(|candidate_lanes)) begin
-                batch_lanes <= '0;
-                lane_read_issued <= '0;
+            if ((batch_lanes == 0) || discard_batch) begin
+                //Which lanes have neighbors from the current batch that have not been looked at?
+                batch_lanes <= neighbor_valid;
+                //Which lanes had their read requests accepted for this batch?
+                lane_read_issued <= accepted_lanes;
+            end
+            else begin
+                lane_read_issued <= lane_read_issued | accepted_lanes;
             end
             for (int lane = 0; lane < NUM_LANES; lane++) begin
                 if (neighbor_valid[lane] && neighbor_ready[lane]) begin
-                    lane_read_issued[lane] <= 1'b1;
                     neighbor_id[lane] <= neighbor_out[lane];
                 end
                 if(read_data_valid_state[lane])
@@ -299,10 +312,6 @@ always_ff @(posedge clk or negedge rst_n) begin
                     can_enter_reg[lane] <= can_enter_out[lane];
                 end
             end
-            //If we have bot recorded the current batch, and at least one 
-            //lane offers a neighbor, remember which lanes offer neighbors.
-            if (batch_lanes == 0 && (|neighbor_valid))
-                batch_lanes <= neighbor_valid;
         end
         else if (current_state == CHECK_NEIGHBOR) begin
             for (int lane = 0; lane < NUM_LANES; lane++) begin
@@ -319,7 +328,7 @@ always_ff @(posedge clk or negedge rst_n) begin
         end
         else if (current_state == WAIT_NEIGHBOR_ENQUEUE) begin
             if(queue_done)
-                if(next_state == READ_NEIGHBOR) begin
+                if (next_state == READ_NEIGHBOR || next_state == PICK_NEXT) begin
                     batch_lanes <= '0;
                     lane_read_issued <= '0;
                 end
@@ -367,18 +376,18 @@ always_comb begin
         read_valid_weight[lane] = 1'b0;
         read_valid_state[lane] = 1'b0;
         
-        // Start with the saved results.
+        //Start with the saved results.
         lane_discovered[lane] = vertex_reg[lane].discovered;
         lane_can_enter[lane] = can_enter_reg[lane];
 
-        // Use newly returned RAM data when available.
+        //Use new RAM data when available.
         if (read_data_valid_state[lane])
             lane_discovered[lane] = vertex_read[lane].discovered;
 
         if (read_data_valid_weight[lane])
             lane_can_enter[lane] = can_enter_out[lane];
 
-        // Decide whether this lane needs processing.
+        //Which neighbors are undiscovered and eligible to enter?
         candidate_lanes[lane] = batch_lanes[lane] &&
                                 !lane_discovered[lane] &&
                                 lane_can_enter[lane];
@@ -400,8 +409,8 @@ always_comb begin
         end
 
         CLEAR_STATE: begin
-            // Clear one vertex per cycle using lane 0.
-            // clear_addr advances by one; other write lanes stay disabled.
+            //Clear one vertex per cycle using lane 0.
+            //clear_addr advances by one; other write lanes stay disabled.
             write_valid_state[0] = 1'b1;
             if (init_done)
                 next_state = READ_SEED;
@@ -414,8 +423,8 @@ always_comb begin
         end
 
         SEED_SOURCE: begin
-            // The seed RAM supplies one seed at a time,
-            // so only one lane is needed to initialize its state.
+            //The seed RAM supplies one seed at a time,
+            //so only one lane is needed to initialize its state.
             write_valid_state[0] = 1'b1;
             write_addr[0] = seed_read_vertex;
             vertex_write[0] = vertex_seed;
@@ -424,21 +433,23 @@ always_comb begin
         end
 
         READ_NEIGHBOR: begin
-            if (move_to_check) begin
-                if(|candidate_lanes)
-                    next_state = CHECK_NEIGHBOR;
+            if (move_to_check && (|candidate_lanes)) begin
+                next_state = CHECK_NEIGHBOR;
             end
-            else if((expand_done || expand_done_reg) && (batch_lanes == 0))
+            else if ((expand_done || expand_done_reg) &&
+                    ((batch_lanes == 0) || discard_batch)) begin
                 next_state = PICK_NEXT;
+            end
             else begin
-                for(int lane = 0; lane < NUM_LANES; lane++) begin
-                    if (neighbor_valid[lane] && !lane_read_issued[lane]) begin
+                for (int lane = 0; lane < NUM_LANES; lane++) begin
+                    if (neighbor_valid[lane] &&
+                        (!lane_read_issued[lane] || discard_batch)) begin
                         read_valid_state[lane] = 1'b1;
                         read_valid_weight[lane] = 1'b1;
                     end
-                    if (read_ready_weight[lane] && read_ready_state[lane]) begin
+
+                    if (read_ready_weight[lane] && read_ready_state[lane])
                         neighbor_ready[lane] = 1'b1;
-                    end
                 end
             end
         end
@@ -481,12 +492,15 @@ always_comb begin
 
         WAIT_NEIGHBOR_ENQUEUE: begin
             if (queue_done) begin
-                if(|remaining_candidates)
+                if (|remaining_candidates)
                     next_state = CHECK_NEIGHBOR;
+                else if (expand_done || expand_done_reg)
+                    next_state = PICK_NEXT;
                 else
                     next_state = READ_NEIGHBOR;
             end
         end
+        
 
         ENQUEUE_SOURCE: begin
             if (queue_busy == 0) begin

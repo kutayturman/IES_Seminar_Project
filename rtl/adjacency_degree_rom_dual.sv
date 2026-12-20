@@ -12,18 +12,11 @@ module adjacency_degree_rom_dual #(
 )(
     input  logic clk,
     input  logic [VERTEX_BITS-1:0] vertex_in,
-    input  logic [NUM_LANES-1:0][SLOT_BITS-1:0] slot_in,
+    input logic [NUM_LANES-1:0][ADDR_BITS-1:0] adjacency_addr,
 
     output logic [NUM_LANES-1:0][VERTEX_BITS-1:0] neighbor_out,
     output logic [DEGREE_W-1:0] degree_out
 );
-
-logic [NUM_LANES-1:0][ADDR_BITS-1:0] adjacency_addr;
-
-generate
-    for (genvar lane = 0; lane < NUM_LANES; lane++)
-        assign adjacency_addr[lane] = vertex_in * MAX_DEGREE + slot_in[lane];
-endgenerate
 
 rom_dual #(
     .DEPTH(NUM_ADJ_SLOTS),
