@@ -15,7 +15,7 @@ module dijkstra_core #(
     localparam int SEED_BITS = $clog2(MAX_SEEDS),
     localparam int SEED_COUNT_BITS = $clog2(MAX_SEEDS + 1),
     localparam int STATE_BITS = 1 + DISTANCE_BITS + VERTEX_BITS
-)(
+    )(
     input logic clk,
     input logic rst_n,
     input logic start,
@@ -133,9 +133,14 @@ logic [NUM_LANES-1:0] accepted_lanes;
 
 logic [NUM_LANES-1:0][VERTEX_BITS-1:0] ram_write_addr;
 
+logic fetch_on_push;
+logic issue_group; 
+logic fresh_group;
+
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
 localparam int CLEAR_WIDTH = 1 << ($clog2((NUM_LANES < NUM_BANKS ? NUM_LANES : NUM_BANKS) + 1) - 1);
+localparam int LANE_BITS  = (NUM_LANES > 1) ? $clog2(NUM_LANES) : 1;
 
 //Remaps vertex IDs at the RAM ports to reduce bank conflicts between
 //accesses spaced by NUM_BANKS (or odd multiples of it). Even rows stay unchanged;
@@ -173,7 +178,7 @@ endfunction
 
 assign init_done = (int'(clear_addr) + CLEAR_WIDTH >= NUM_VERTICES) && current_state == CLEAR_STATE;
 assign done = (current_state == DONE);
-assign expand_start = (current_state == WAIT_DEQUEUE) && !expand_busy;
+assign expand_start = deq_valid;
 assign seed_read_addr = SEED_BITS'(seed_index);
 
 //Have all the lanes in this batch had their read requests accepted? If so move to CHECK_NEIGHBOR
@@ -185,6 +190,28 @@ assign discard_batch = (current_state == READ_NEIGHBOR) &&
                        !(|candidate_lanes);
 
 assign accepted_lanes = neighbor_valid & neighbor_ready;
+assign fetch_on_push = (current_state == PROCESS_NEIGHBOR) &&
+                       !(|remaining_candidates) && !(expand_done || expand_done_reg);
+
+//Issue only for a fresh group or for lanes still waiting on a bank.
+//The queue is idle again by the next CHECK_NEIGHBOR or PICK_NEXT.
+assign fresh_group = discard_batch || fetch_on_push || (batch_lanes == 0);
+assign issue_group = (current_state == READ_NEIGHBOR && (!move_to_check || discard_batch)) ||
+                     (current_state == WAIT_DEQUEUE && queue_done) || fetch_on_push;
+
+//Start reading the next batch speculatively once move_to_check is high
+//instead of waiting on discard_batch from the RAM outputs, which breaks
+//the RAM to RAM timing path. Two of the conditions was recommended by AI.
+assign read_valid_weight = neighbor_valid &
+    ({NUM_LANES{current_state == READ_NEIGHBOR}} &
+     (~lane_read_issued | {NUM_LANES{move_to_check}}) |
+     {NUM_LANES{(current_state == WAIT_DEQUEUE && queue_done) || fetch_on_push}});
+assign read_valid_state = (current_state == IDLE) ? NUM_LANES'(1) : read_valid_weight;
+
+//Only accept the next batch from the expander if we actually need it;
+//otherwise keep the expander stalled while we go process the current batch.
+//One of the conditions was recommended by AI.
+assign neighbor_ready = read_ready_weight & read_ready_state & {NUM_LANES{issue_group}};
 
 vertex_state_dual #(
     .NUM_VERTICES(NUM_VERTICES),
@@ -272,7 +299,7 @@ neighbor_expander_dual #(
     .clk(clk),
     .rst_n(rst_n),
     .start(expand_start),
-    .vertex_in(vertex_id),
+    .vertex_in(vertex_out),
     .neighbor_ready(neighbor_ready),
     .neighbor_valid(neighbor_valid),
     .busy(expand_busy),
@@ -326,8 +353,8 @@ always_ff @(posedge clk or negedge rst_n) begin
             // output becomes valid after the READ_SEED clock edge.
             vertex_id <= seed_read_vertex;
         end
-        else if (current_state == READ_NEIGHBOR) begin
-            if ((batch_lanes == 0) || discard_batch) begin
+        else if (current_state == READ_NEIGHBOR || issue_group) begin
+            if (fresh_group) begin
                 //Which lanes have neighbors from the current batch that have not been looked at?
                 batch_lanes <= neighbor_valid;
                 //Which lanes had their read requests accepted for this batch?
@@ -363,17 +390,14 @@ always_ff @(posedge clk or negedge rst_n) begin
             selected_lane <= found_lane;
         end
         else if (current_state == WAIT_NEIGHBOR_ENQUEUE) begin
-            if(queue_done)
-                if (next_state == READ_NEIGHBOR || next_state == PICK_NEXT) begin
-                    batch_lanes <= '0;
-                    lane_read_issued <= '0;
-                end
-                else
-                    batch_lanes[selected_lane] <= '0;
+            if(queue_done) begin
+                batch_lanes <= '0;
+                lane_read_issued <= '0;
+            end
         end
         else if (current_state == PROCESS_NEIGHBOR) begin
-            if (extended_distance[selected_lane] >= {1'b0, INFINITE_DISTANCE})
-                batch_lanes[selected_lane] <= 1'b0;
+            //fetch_on_push takes the issue_group branch above instead
+            batch_lanes[selected_lane] <= 1'b0;
         end
         else if (current_state == WAIT_SOURCE_ENQUEUE) begin
             if (queue_done && seed_index < seed_count_reg - 1) begin
@@ -394,6 +418,30 @@ always_ff @(posedge clk or negedge rst_n) begin
 end
 
 always_comb begin
+    for (int lane = 0; lane < NUM_LANES; lane++) begin
+        //Start with the saved results.
+        lane_discovered[lane] = vertex_reg[lane].discovered;
+        lane_can_enter[lane] = can_enter_reg[lane];
+
+        //Only use new RAM data in READ_NEIGHBOR so CHECK_NEIGHBOR sticks to the
+        //saved registers and ignores any canceled read.
+        if (current_state == READ_NEIGHBOR && read_data_valid_state[lane])
+            lane_discovered[lane] = vertex_read[lane].discovered;
+
+        if (current_state == READ_NEIGHBOR && read_data_valid_weight[lane])
+            lane_can_enter[lane] = can_enter_out[lane];
+
+        //Which neighbors are undiscovered and eligible to enter?
+        candidate_lanes[lane] = batch_lanes[lane] &&
+                                !lane_discovered[lane] &&
+                                lane_can_enter[lane];
+    end
+
+    remaining_candidates = candidate_lanes;
+    remaining_candidates[selected_lane] = 1'b0;
+end
+
+always_comb begin
     next_state = current_state;
 
     enq_valid = 1'b0; 
@@ -408,34 +456,11 @@ always_comb begin
         write_valid_state[lane] = 1'b0;
         write_addr[lane] = clear_addr;
         vertex_write[lane] = vertex_init;
-        neighbor_ready[lane] = 1'b0;
-        read_valid_weight[lane] = 1'b0;
-        read_valid_state[lane] = 1'b0;
-        
-        //Start with the saved results.
-        lane_discovered[lane] = vertex_reg[lane].discovered;
-        lane_can_enter[lane] = can_enter_reg[lane];
-
-        //Use new RAM data when available.
-        if (read_data_valid_state[lane])
-            lane_discovered[lane] = vertex_read[lane].discovered;
-
-        if (read_data_valid_weight[lane])
-            lane_can_enter[lane] = can_enter_out[lane];
-
-        //Which neighbors are undiscovered and eligible to enter?
-        candidate_lanes[lane] = batch_lanes[lane] &&
-                                !lane_discovered[lane] &&
-                                lane_can_enter[lane];
     end
-
-    remaining_candidates = candidate_lanes;
-    remaining_candidates[selected_lane] = 1'b0;
 
     case (current_state)
 
         IDLE: begin
-            read_valid_state[0] = 1'b1;
             if (start) begin
                 next_state = CLEAR_STATE;
             end
@@ -479,18 +504,11 @@ always_comb begin
                     ((batch_lanes == 0) || discard_batch)) begin
                 next_state = PICK_NEXT;
             end
-            else begin
-                for (int lane = 0; lane < NUM_LANES; lane++) begin
-                    if (neighbor_valid[lane] &&
-                        (!lane_read_issued[lane] || discard_batch)) begin
-                        read_valid_state[lane] = 1'b1;
-                        read_valid_weight[lane] = 1'b1;
-                    end
+        end
 
-                    if (read_ready_weight[lane] && read_ready_state[lane])
-                        neighbor_ready[lane] = 1'b1;
-                end
-            end
+        WAIT_DEQUEUE: begin
+            if (queue_done)
+                next_state = READ_NEIGHBOR;
         end
 
         CHECK_NEIGHBOR: begin
@@ -507,14 +525,13 @@ always_comb begin
             end
         end
         PROCESS_NEIGHBOR: begin
-            if (extended_distance[selected_lane] >= {1'b0, INFINITE_DISTANCE}) begin
-                next_state = CHECK_NEIGHBOR;
-            end
-            else begin
-                write_valid_state[selected_lane] = 1'b1;
-                write_addr[selected_lane] = neighbor_id[selected_lane];
+            //Commit and enqueue unless the distance overflowed
+            if (extended_distance[selected_lane] < {1'b0, INFINITE_DISTANCE}) begin
+                //Only one discovery is committed per cycle
+                write_valid_state[0] = 1'b1;
+                write_addr[0] = neighbor_id[selected_lane];
 
-                vertex_write[selected_lane] = '{
+                vertex_write[0] = '{
                     discovered: 1'b1,
                     distance: extended_distance[selected_lane][DISTANCE_BITS-1:0],
                     parent: vertex_id
@@ -523,20 +540,22 @@ always_comb begin
                 enq_valid = 1'b1;
                 enq_fifo = weight_id_reg[selected_lane];
                 enq_vertex = neighbor_id[selected_lane];
-                enq_distance = vertex_write[selected_lane].distance;
-
-                next_state = WAIT_NEIGHBOR_ENQUEUE;
+                enq_distance = vertex_write[0].distance;
             end
+
+            //Overlap the next batch fetch if this was the last candidate. This part was 
+            //recommended by AI
+            if (fetch_on_push)
+                next_state = READ_NEIGHBOR;
+            else if (extended_distance[selected_lane] >= {1'b0, INFINITE_DISTANCE} || |remaining_candidates)
+                next_state = CHECK_NEIGHBOR;
+            else
+                next_state = WAIT_NEIGHBOR_ENQUEUE;
         end
 
         WAIT_NEIGHBOR_ENQUEUE: begin
             if (queue_done) begin
-                if (|remaining_candidates)
-                    next_state = CHECK_NEIGHBOR;
-                else if (expand_done || expand_done_reg)
-                    next_state = PICK_NEXT;
-                else
-                    next_state = READ_NEIGHBOR;
+                next_state = PICK_NEXT;
             end
         end
         
@@ -570,11 +589,6 @@ always_comb begin
                 else
                     next_state = DONE;
             end
-        end
-
-        WAIT_DEQUEUE: begin
-            if(queue_done)
-                next_state = READ_NEIGHBOR;
         end
 
         DONE: begin
