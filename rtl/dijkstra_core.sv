@@ -131,10 +131,47 @@ logic [NUM_LANES-1:0] lane_can_enter;
 logic discard_batch;
 logic [NUM_LANES-1:0] accepted_lanes;
 
+logic [NUM_LANES-1:0][VERTEX_BITS-1:0] ram_write_addr;
+
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
+localparam int CLEAR_WIDTH = 1 << ($clog2((NUM_LANES < NUM_BANKS ? NUM_LANES : NUM_BANKS) + 1) - 1);
 
-assign init_done = (clear_addr == NUM_VERTICES - 1) && current_state == CLEAR_STATE;
+//Remaps vertex IDs at the RAM ports to reduce bank conflicts between
+//accesses spaced by NUM_BANKS (or odd multiples of it). Even rows stay unchanged;
+//odd rows swap the lower and upper half of the banks.
+//Skips any partial last row so addresses stay in bounds and unique. 
+//Everything outside the RAMs still uses the original vertex IDs. The code was written by me
+//but the function logic was recommended by AI.
+function automatic logic [VERTEX_BITS-1:0] ram_addr(input logic [VERTEX_BITS-1:0] v);
+    int row;
+    int bank;
+    logic is_full_row;
+    logic is_pow2;
+    is_pow2 = (NUM_BANKS > 1) && ((NUM_BANKS & (NUM_BANKS - 1)) == 0);
+
+    if(!is_pow2)
+        return v;
+
+    is_full_row = (NUM_VERTICES % NUM_BANKS == 0) || (int'(v) < (NUM_VERTICES / NUM_BANKS) * NUM_BANKS);
+
+    if(!is_full_row)
+        return v;
+
+    row  = int '(v) / NUM_BANKS;
+    bank = int '(v) % NUM_BANKS;
+
+    if (row % 2 == 1) begin
+        //Swap lower and upper half of the banks
+        if (bank < NUM_BANKS/2)
+            bank = bank + NUM_BANKS/2;
+        else
+            bank = bank - NUM_BANKS/2;
+    end
+    return VERTEX_BITS'(row * NUM_BANKS + bank);
+endfunction
+
+assign init_done = (int'(clear_addr) + CLEAR_WIDTH >= NUM_VERTICES) && current_state == CLEAR_STATE;
 assign done = (current_state == DONE);
 assign expand_start = (current_state == WAIT_DEQUEUE) && !expand_busy;
 assign seed_read_addr = SEED_BITS'(seed_index);
@@ -157,7 +194,7 @@ vertex_state_dual #(
 ) vertex_state_ram (
     .clk(clk),
     .write_valid(write_valid_state),
-    .write_addr(write_addr),
+    .write_addr(ram_write_addr),
     .read_addr(vertex_read_addr),
     .read_valid(read_valid_state),
     .vertex_write(vertex_write),
@@ -177,7 +214,7 @@ vertex_weight_ram_dual #(
     .clk(clk),
     .write_en(weight_write_en),
     .can_enter_in(can_enter_in),
-    .write_addr(weight_write_addr),
+    .write_addr(ram_addr(weight_write_addr)),
     .read_addr(internal_vertex_read_addr),
     .weight_write_value(weight_write_value),
     .weight_write_id(weight_write_id),
@@ -245,11 +282,10 @@ neighbor_expander_dual #(
 
 generate
     for (genvar lane=0; lane < NUM_LANES; lane++) begin
-        assign internal_vertex_read_addr[lane] = (current_state == READ_NEIGHBOR) ?
-            neighbor_out[lane] : neighbor_id[lane];
+        assign ram_write_addr[lane] = ram_addr(write_addr[lane]);
+        assign internal_vertex_read_addr[lane] = ram_addr(neighbor_out[lane]);
         assign vertex_read_addr[lane] = (current_state == IDLE) ? 
-            external_vertex_read_addr[lane] : internal_vertex_read_addr[lane];
-        
+            ram_addr(external_vertex_read_addr[lane]) : internal_vertex_read_addr[lane];
         assign vertex_discovered[lane] = vertex_read[lane].discovered;
         assign vertex_distance[lane] =  vertex_read[lane].distance;
         assign vertex_parent[lane] = vertex_read[lane].parent;
@@ -280,10 +316,10 @@ always_ff @(posedge clk or negedge rst_n) begin
             seed_count_reg <= seed_count;
         end 
         else if (current_state == CLEAR_STATE) begin
-            if (clear_addr == NUM_VERTICES - 1)
+            if (init_done)
                 clear_addr <= '0;
             else
-                clear_addr <= clear_addr + 1;
+                clear_addr <= clear_addr + VERTEX_BITS'(CLEAR_WIDTH);
         end
         else if(current_state == SEED_SOURCE) begin
             // Capture the seed here because the synchronous RAM
@@ -411,9 +447,12 @@ always_comb begin
         CLEAR_STATE: begin
             //Clear one vertex per cycle using lane 0.
             //clear_addr advances by one; other write lanes stay disabled.
-            write_valid_state[0] = 1'b1;
+            for (int lane = 0; lane < CLEAR_WIDTH; lane++) begin
+                write_valid_state[lane] = (int'(clear_addr) + lane < NUM_VERTICES);
+                write_addr[lane] = clear_addr + VERTEX_BITS'(lane);
+            end
             if (init_done)
-                next_state = READ_SEED;
+                next_state = (seed_count_reg == 0) ? DONE : READ_SEED;
             else
                 next_state = CLEAR_STATE;
         end
