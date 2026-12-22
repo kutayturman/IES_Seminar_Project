@@ -137,6 +137,10 @@ logic fetch_on_push;
 logic issue_group; 
 logic fresh_group;
 
+logic commit_valid;
+logic [VERTEX_BITS-1:0] commit_addr;
+vertex_state_t commit_data;
+
 localparam logic [STATE_BITS-1:0] vertex_init = {1'b0, INFINITE_DISTANCE, {VERTEX_BITS{1'b1}}};
 localparam logic [STATE_BITS-1:0] vertex_seed = {1'b1, {DISTANCE_BITS{1'b0}}, {VERTEX_BITS{1'b1}}};
 localparam int CLEAR_WIDTH = 1 << ($clog2((NUM_LANES < NUM_BANKS ? NUM_LANES : NUM_BANKS) + 1) - 1);
@@ -148,32 +152,18 @@ localparam int LANE_BITS  = (NUM_LANES > 1) ? $clog2(NUM_LANES) : 1;
 //Skips any partial last row so addresses stay in bounds and unique. 
 //Everything outside the RAMs still uses the original vertex IDs. The code was written by me
 //but the function logic was recommended by AI.
-function automatic logic [VERTEX_BITS-1:0] ram_addr(input logic [VERTEX_BITS-1:0] v);
-    int row;
-    int bank;
-    logic is_full_row;
-    logic is_pow2;
-    is_pow2 = (NUM_BANKS > 1) && ((NUM_BANKS & (NUM_BANKS - 1)) == 0);
-
-    if(!is_pow2)
+function automatic logic [VERTEX_BITS-1:0] ram_addr(
+    input logic [VERTEX_BITS-1:0] v
+);
+    if (NUM_BANKS <= 1 ||
+        (NUM_BANKS & (NUM_BANKS - 1)) != 0)
         return v;
 
-    is_full_row = (NUM_VERTICES % NUM_BANKS == 0) || (int'(v) < (NUM_VERTICES / NUM_BANKS) * NUM_BANKS);
-
-    if(!is_full_row)
+    if (NUM_VERTICES % NUM_BANKS != 0 &&
+        int'(v) >= (NUM_VERTICES / NUM_BANKS) * NUM_BANKS)
         return v;
 
-    row  = int '(v) / NUM_BANKS;
-    bank = int '(v) % NUM_BANKS;
-
-    if (row % 2 == 1) begin
-        //Swap lower and upper half of the banks
-        if (bank < NUM_BANKS/2)
-            bank = bank + NUM_BANKS/2;
-        else
-            bank = bank - NUM_BANKS/2;
-    end
-    return VERTEX_BITS'(row * NUM_BANKS + bank);
+    return v ^ ((v & VERTEX_BITS'(NUM_BANKS)) >> 1);
 endfunction
 
 assign init_done = (int'(clear_addr) + CLEAR_WIDTH >= NUM_VERTICES) && current_state == CLEAR_STATE;
@@ -320,6 +310,21 @@ generate
 
 endgenerate
 
+//Keep overflow checking and lane selection off the RAM write path.
+//Schedule the accepted neighbor write for the next edge. Until the next
+//pop we only read other IDs in this row.
+always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)
+        commit_valid <= 1'b0;
+    else
+        commit_valid <= (current_state == PROCESS_NEIGHBOR) && enq_valid;
+end
+
+always_ff @(posedge clk) begin
+    commit_addr <= enq_vertex;
+    commit_data <= '{discovered: 1'b1, distance: enq_distance, parent: vertex_id};
+end
+
 always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
         current_state <= IDLE;
@@ -404,7 +409,7 @@ always_ff @(posedge clk or negedge rst_n) begin
                 seed_index <= seed_index + 1;
             end
         end
-        else if (current_state == PICK_NEXT && deq_valid) begin
+        if (deq_valid) begin
             expand_done_reg <= 1'b0;
             vertex_id        <= vertex_out;
             current_distance <= distance_out;
@@ -436,8 +441,16 @@ always_comb begin
                                 !lane_discovered[lane] &&
                                 lane_can_enter[lane];
     end
+end
 
-    remaining_candidates = candidate_lanes;
+always_comb begin
+    for (int lane = 0; lane < NUM_LANES; lane++) begin
+        remaining_candidates[lane] =
+            batch_lanes[lane] &&
+            !vertex_reg[lane].discovered &&
+            can_enter_reg[lane];
+    end
+
     remaining_candidates[selected_lane] = 1'b0;
 end
 
@@ -456,6 +469,12 @@ always_comb begin
         write_valid_state[lane] = 1'b0;
         write_addr[lane] = clear_addr;
         vertex_write[lane] = vertex_init;
+    end
+
+    if (commit_valid) begin
+        write_valid_state[0] = 1'b1;
+        write_addr[0] = commit_addr;
+        vertex_write[0] = commit_data;
     end
 
     case (current_state)
@@ -502,7 +521,15 @@ always_comb begin
             end
             else if ((expand_done || expand_done_reg) &&
                     ((batch_lanes == 0) || discard_batch)) begin
-                next_state = PICK_NEXT;
+                //The current vertex is done and the queue already has a settled next 
+                //minimum ready. Instead of spending a cycle walking into PICK_NEXT, 
+                //the core asserts deq_valid = 1'b1  and jumps straight to WAIT_DEQUEUE.
+                if (!queue_busy && valid_out) begin
+                    deq_valid = 1'b1;
+                    next_state = WAIT_DEQUEUE;
+                end
+                else
+                    next_state = PICK_NEXT;
             end
         end
 
@@ -516,7 +543,7 @@ always_comb begin
                 if (candidate_lanes[lane] && !found_neighbor) begin
                     found_neighbor = 1'b1;
                     found_lane = lane;
-                    if (!queue_busy)
+                    if (!queue_busy || queue_done)
                         next_state = PROCESS_NEIGHBOR;
                 end
             end
@@ -527,20 +554,10 @@ always_comb begin
         PROCESS_NEIGHBOR: begin
             //Commit and enqueue unless the distance overflowed
             if (extended_distance[selected_lane] < {1'b0, INFINITE_DISTANCE}) begin
-                //Only one discovery is committed per cycle
-                write_valid_state[0] = 1'b1;
-                write_addr[0] = neighbor_id[selected_lane];
-
-                vertex_write[0] = '{
-                    discovered: 1'b1,
-                    distance: extended_distance[selected_lane][DISTANCE_BITS-1:0],
-                    parent: vertex_id
-                };
-
                 enq_valid = 1'b1;
                 enq_fifo = weight_id_reg[selected_lane];
                 enq_vertex = neighbor_id[selected_lane];
-                enq_distance = vertex_write[0].distance;
+                enq_distance = extended_distance[selected_lane][DISTANCE_BITS-1:0];
             end
 
             //Overlap the next batch fetch if this was the last candidate. This part was 

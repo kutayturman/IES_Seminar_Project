@@ -8,7 +8,7 @@ module neighbor_expander_dual #(
     localparam int DEGREE_W = $clog2(MAX_DEGREE + 1),
     localparam int SLOT_BITS = $clog2(MAX_DEGREE + 1),
     localparam int ADJ_ADDR_BITS = $clog2(MAX_DEGREE * NUM_VERTICES)
-)(
+    )(
     input  logic clk,
     input  logic rst_n,
     input  logic start,
@@ -36,6 +36,10 @@ logic [DEGREE_W-1:0] degree_reg;
 logic [NUM_LANES-1:0][ADJ_ADDR_BITS-1:0] adj_addr_reg;
 logic [NUM_LANES-1:0][ADJ_ADDR_BITS-1:0] next_adj_addr_reg;
 
+logic accept_start;
+
+logic [NUM_LANES-1:0] refill_wait;
+
 typedef enum logic [1:0] {
     IDLE,
     OUTPUT,
@@ -62,7 +66,7 @@ state_t current_state, next_state;
 assign busy = (current_state != IDLE);
 assign done = (current_state == DONE);
 assign no_neighbor = (degree_reg == 0);
-
+assign accept_start = start && (current_state == IDLE || done);
 
 generate
     for (genvar lane = 0; lane < NUM_LANES; lane++) begin
@@ -81,9 +85,16 @@ always_ff @(posedge clk or negedge rst_n) begin
         degree_reg <= '0;
         adj_addr_reg <= '0;
         next_adj_addr_reg <= '0;
+        refill_wait <= '0;
     end else begin
         current_state <= next_state;
-        if (current_state == IDLE && start) begin
+        for (int i = 0; i < NUM_LANES; i++) begin
+            refill_wait[i] <=
+                (current_state == OUTPUT) &&
+                advance_to_next_neighbor[i] &&
+                (int'(slot_counter[i]) + NUM_LANES < degree_reg);
+        end
+        if (accept_start) begin
             vertex_reg <= vertex_in;
             for(int i = 0; i < NUM_LANES; i++)
                 slot_counter[i] <= i; // Reset slot counter
@@ -122,10 +133,10 @@ always_comb begin
 
     rom_vertex_in = vertex_reg; // Default to the current vertex in the ROM
     case (current_state)
-        IDLE: begin
-            if (start) begin
+        IDLE, DONE: begin
+            rom_vertex_in = vertex_in; // Load the new vertex into the ROM
+            if (accept_start) begin
                 next_state = LOAD_DEGREE; // If start is asserted, go to LOAD_DEGREE state
-                rom_vertex_in = vertex_in; // Load the new vertex into the ROM
             end
             else begin
                 next_state = IDLE;
@@ -140,7 +151,7 @@ always_comb begin
         OUTPUT: begin
             if (degree_reg > 0)
                 for(int i = 0; i < NUM_LANES; i++) begin
-                    if(slot_counter[i] < degree_reg)
+                    if(slot_counter[i] < degree_reg && !refill_wait[i])
                         neighbor_valid[i] = 1'b1;
                     else
                         neighbor_valid[i] = 1'b0;
@@ -165,19 +176,6 @@ always_comb begin
                 else
                     next_state = OUTPUT;
             end
-
-            for(int i = 0; i < NUM_LANES; i++) begin
-                if (advance_to_next_neighbor[i] && (slot_counter[i] + NUM_LANES < degree_reg)) begin
-                    // Request the next neighbor from the ROM during the
-                    // current neighbor's acknowledgment, that way we do not need
-                    // to return to READ_ROM between neighbors. Keep the current slot
-                    // if the core is not ready or the last neighbor has been reached.
-                    rom_adj_addr[i] = next_adj_addr_reg[i];
-                end
-            end
-        end
-        DONE: begin
-            next_state = IDLE;
         end
         default: begin
             next_state = IDLE; // Default case
