@@ -20,6 +20,9 @@ module neighbor_expander_dual #(
     output logic [NUM_LANES-1:0][VERTEX_BITS-1:0] neighbor_out
 );
 
+localparam int BUFFER_DEPTH = (MAX_DEGREE + NUM_LANES - 1) / NUM_LANES;
+localparam int GROUP_BITS = $clog2(BUFFER_DEPTH + 1);
+
 logic [VERTEX_BITS-1:0] vertex_reg;
 logic [NUM_LANES-1:0][SLOT_BITS-1:0] slot_counter;
 
@@ -34,11 +37,11 @@ logic [NUM_LANES-1:0] lane_finished;
 
 logic [DEGREE_W-1:0] degree_reg;
 logic [NUM_LANES-1:0][ADJ_ADDR_BITS-1:0] adj_addr_reg;
-logic [NUM_LANES-1:0][ADJ_ADDR_BITS-1:0] next_adj_addr_reg;
 
 logic accept_start;
 
-logic [NUM_LANES-1:0] refill_wait;
+logic [VERTEX_BITS-1:0] neighbor_buffer [0:NUM_LANES-1][0:BUFFER_DEPTH-1];
+logic [GROUP_BITS-1:0] filled_groups;
 
 typedef enum logic [1:0] {
     IDLE,
@@ -70,8 +73,10 @@ assign accept_start = start && (current_state == IDLE || done);
 
 generate
     for (genvar lane = 0; lane < NUM_LANES; lane++) begin
-        assign neighbor_out[lane] = rom_neighbor_out[lane];
         assign advance_to_next_neighbor[lane] = (neighbor_ready[lane]) && (neighbor_valid[lane]);
+        assign neighbor_out[lane] = neighbor_valid[lane]
+                                    ? neighbor_buffer[lane][slot_counter[lane] / NUM_LANES]
+                                    : '0;
     end
 endgenerate
 
@@ -84,16 +89,8 @@ always_ff @(posedge clk or negedge rst_n) begin
         vertex_reg <= '0;
         degree_reg <= '0;
         adj_addr_reg <= '0;
-        next_adj_addr_reg <= '0;
-        refill_wait <= '0;
     end else begin
         current_state <= next_state;
-        for (int i = 0; i < NUM_LANES; i++) begin
-            refill_wait[i] <=
-                (current_state == OUTPUT) &&
-                advance_to_next_neighbor[i] &&
-                (int'(slot_counter[i]) + NUM_LANES < degree_reg);
-        end
         if (accept_start) begin
             vertex_reg <= vertex_in;
             for(int i = 0; i < NUM_LANES; i++)
@@ -101,19 +98,33 @@ always_ff @(posedge clk or negedge rst_n) begin
         end 
         else if (current_state == LOAD_DEGREE) begin
             degree_reg <= rom_degree_out;
+            filled_groups <= 1;
+
             for (int lane = 0; lane < NUM_LANES; lane++) begin
-                adj_addr_reg[lane] <= ADJ_ADDR_BITS'(vertex_reg * MAX_DEGREE + lane);
-                next_adj_addr_reg[lane] <= ADJ_ADDR_BITS'(vertex_reg * MAX_DEGREE + lane + NUM_LANES);
+                neighbor_buffer[lane][0] <= rom_neighbor_out[lane];
+
+                adj_addr_reg[lane] <=
+                    ADJ_ADDR_BITS'(vertex_reg * MAX_DEGREE
+                                + 2 * NUM_LANES + lane);
             end
         end
         else if (current_state == OUTPUT) begin
-            for(int i = 0; i < NUM_LANES; i++) begin
-                if(advance_to_next_neighbor[i]) begin
-                    if (slot_counter[i] + NUM_LANES < degree_reg) begin
+
+            // Fetch independently of consumption.
+            if (filled_groups < BUFFER_DEPTH) begin
+                for (int i = 0; i < NUM_LANES; i++) begin
+                    neighbor_buffer[i][filled_groups] <= rom_neighbor_out[i];
+                    adj_addr_reg[i] <= adj_addr_reg[i] + NUM_LANES;
+                end
+
+                filled_groups <= filled_groups + 1'b1;
+            end
+
+            // Consumption.
+            for (int i = 0; i < NUM_LANES; i++) begin
+                if (advance_to_next_neighbor[i]) begin
+                    if (slot_counter[i] + NUM_LANES < degree_reg)
                         slot_counter[i] <= slot_counter[i] + NUM_LANES;
-                        adj_addr_reg[i] <= next_adj_addr_reg[i];
-                        next_adj_addr_reg[i] <= next_adj_addr_reg[i] + NUM_LANES;
-                    end
                     else
                         slot_counter[i] <= degree_reg;
                 end
@@ -135,6 +146,13 @@ always_comb begin
     case (current_state)
         IDLE, DONE: begin
             rom_vertex_in = vertex_in; // Load the new vertex into the ROM
+            
+            //Fetch the first group earlier so that we can register it during 
+            //LOAD_DEGREE without delaying its consumption
+            for (int i = 0; i < NUM_LANES; i++) begin
+                rom_adj_addr[i] =
+                    ADJ_ADDR_BITS'(vertex_in * MAX_DEGREE + i);
+            end  
             if (accept_start) begin
                 next_state = LOAD_DEGREE; // If start is asserted, go to LOAD_DEGREE state
             end
@@ -144,22 +162,23 @@ always_comb begin
         end
         LOAD_DEGREE: begin
             for (int i = 0; i < NUM_LANES; i++) begin
-                rom_adj_addr[i] = ADJ_ADDR_BITS'(vertex_reg * MAX_DEGREE + i);
-            end
+            rom_adj_addr[i] = (NUM_LANES + i < MAX_DEGREE)
+                ? ADJ_ADDR_BITS'(vertex_reg * MAX_DEGREE + NUM_LANES + i)
+                : '0;
+        end
             next_state = OUTPUT;
         end
         OUTPUT: begin
-            if (degree_reg > 0)
-                for(int i = 0; i < NUM_LANES; i++) begin
-                    if(slot_counter[i] < degree_reg && !refill_wait[i])
-                        neighbor_valid[i] = 1'b1;
-                    else
-                        neighbor_valid[i] = 1'b0;
-                end
-            else
-                for(int i = 0; i < NUM_LANES; i++)
-                    neighbor_valid[i] = 1'b0;
+           for (int i = 0; i < NUM_LANES; i++) begin
+                neighbor_valid[i] =
+                    (slot_counter[i] < degree_reg) &&
+                    (slot_counter[i] / NUM_LANES < filled_groups);
 
+                rom_adj_addr[i] =
+                    ((int'(filled_groups) + 1) * NUM_LANES + i < MAX_DEGREE)
+                    ? adj_addr_reg[i]
+                    : '0;
+            end
 
             for (int i = 0; i < NUM_LANES; i++) begin
                 lane_finished[i] = 
