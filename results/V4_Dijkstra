@@ -1,38 +1,87 @@
 # Dijkstra V4
 
-**Date:** 19 December 2026  
-**Branch:** `dijkstra_v4`
+**Last updated:** 25 December 2026  
+**Branch:** `dijkstra_v4`  
 
-V4 adds configurable neighbor lanes and memory banks. Neighbors can be read in parallel; queue insertion still handles one neighbor at a time.
+V4 supports a configurable number of lanes and memory banks. This allows us to read multiple neighbors in parallel. The FIFO structure is still the same, and we enqueue one neighbor at a time.
 
-## Initial simulation results
+The current version uses 4 lanes and 8 banks. It passes simulation and implementation at 95 MHz.
 
-Same captured MinorMiner query: 1,440 vertices and nine seeds.
+## Changes made in V4
 
-| Lanes | Banks | Total cycles | READ_NEIGHBOR | CHECK_NEIGHBOR | Result |
-|---:|---:|---:|---:|---:|---|
-| 2 | 4 | 36,648 | 18,361 | 9,631 | PASS: all 1,440 vertices |
-| 4 | 8 | 27,145 | 12,886 | 5,603 | PASS: all 1,440 vertices |
-| 16 | 32 | 17,080 | 5,553 | 2,871 | PASS: all 1,440 vertices |
+- Clear multiple vertex states in each clock cycle.
+- Use XOR based bank addressing to reduce bank conflicts. The vertex IDs themselves do not change.
+- Skip groups where none of the neighbors need to be processed.
+- Overlap neighbor reads with queue operations where possible.
+- Start the next vertex expansion earlier.
+- Separate the logic that uses RAM outputs from the logic that uses registered values.
+- Register the vertex state writes and simplify the bank address calculation.
+- Move to `PROCESS_NEIGHBOR` while the queue is finishing its previous operation.
 
-Every run reported 1,440 reachable vertices, zero unreachable vertices, and a maximum distance of **278483471906873**.
+### Prefetching
 
-The V3 baseline took **26,768 cycles**. The 16-lane configuration uses **36.2% fewer cycles**.
+One of the main problems was the long timing paths between the memories. I first registered the next adjacency ROM address to remove the feedback path from the vertex state RAM. However, this meant that the core had to wait an extra cycle for new neighbors. This added 1,846 cycles to the search.
 
-## Update: 20 December 2026
+To avoid these waiting cycles, I added a small buffer to the neighbor expander. The first group of neighbors is fetched at the same time as the degree. The remaining groups are fetched without waiting for the core to accept the current group.
 
-Skipped unnecessary batch checks and overlapped empty batches with the next reads. Registered the degree and precomputed ROM addresses to improve timing.
+With 4 lanes and a maximum degree of 11, each lane needs three 11 bit entries. This is 132 bits of data in total. The core now reads from these registers instead of reading directly from the adjacency ROM.
 
-| Lanes | Banks | Total cycles | READ_NEIGHBOR | CHECK_NEIGHBOR | Setup WNS |
-|---:|---:|---:|---:|---:|---:|
-| 2 | 4 | 21,011 | 10,924 | 1,431 | +0.821 ns |
-| 4 | 8 | 19,482 | 9,395 | 1,431 | -2.253 ns |
+This recovered all 1,846 cycles and removed the direct path between the two memories.
 
-Both configurations passed 1440 vertices. Timing is post synthesis with a 10 ns constraint; the 4 lane configuration still fails setup timing.
+## Simulation results
 
-## Next focus
+All tests below use the same MinorMiner search with 1440 vertices and nine seeds.
 
-- Close setup timing for four lanes and eight banks.
-- Rerun these configurations after changes and compare correctness and cycle counts.
-- Check synthesis resource use and timing for practical configurations.
-- Then implement the planned adjacency prefetching.
+| Version | Lanes / banks | Cycles | Result |
+|---|---:|---:|---|
+| V3 | — | 26,768 | PASS |
+| Initial V4 | 2 / 4 | 36,648 | PASS |
+| Initial V4 | 4 / 8 | 27,145 | PASS |
+| Initial V4 | 16 / 32 | 17,080 | PASS |
+| Optimized V4 | 2 / 4 | 16,844 | PASS |
+| Optimized V4 | 4 / 8 | 12,240 | PASS |
+| After adding the expander wait | 4 / 8 | 14,086 | PASS |
+| After overlapping queue completion | 4 / 8 | 13,770 | PASS |
+| **Final V4 with prefetching** | **4 / 8** | **11,924** | **PASS** |
+
+Compared to V3, the final version needs 55.5% fewer cycles.
+
+All 1440 vertices passed the final testbench. The maximum distance was 278483471906873. All vertices were reachable.
+
+## CPU comparison
+
+| Implementation | Frequency | Search latency |
+|---|---:|---:|
+| MinorMiner CPU (measured median) | — | 139.615 µs |
+| V4 FPGA | 95 MHz | 125.52 µs |
+| V4 FPGA (100 MHz has not met timing) | 100 MHz | 119.24 µs |
+
+At 95 MHz, the FPGA is expected to be 1.11x faster than the CPU for the search itself. This is a 10.1% reduction in latency. We need a frequency of at least 85.41 MHz to beat the CPU benchmark.
+
+## Implementation results
+
+### Timing
+
+| | Result |
+|---|---:|
+| Clock period | 10.526 ns (95 MHz) |
+| WNS | +0.071 ns |
+| TNS | 0.000 ns |
+| WHS | +0.188 ns |
+| Failing setup / hold endpoints | 0 / 0 |
+| Timing | PASS |
+
+### Utilization
+
+| Resource | Used | Available | Utilization |
+|---|---:|---:|---:|
+| Slice LUTs | 4,680 | 14,600 | 32.1% |
+| Slice registers | 1,519 | 29,200 | 5.2% |
+| Slices | 1,395 | 3,650 | 38.2% |
+| BRAM tiles (36 Kb equivalents) | 36 | 45 | 80.0% |
+
+BRAM usage is the main limitation if we want to increase the number of lanes and banks. Prefetching did not increase the BRAM usage compared to the previous 4/8 design.
+
+## AI Usage
+
+I used AI to help analyze the timing reports, grammar check my writing, format the READMEs and suggest optimizations. While AI generated code was not used, I used AI to brainstorm and optimize the design further. I integrated the changes and ran the simulations and implementation. 
