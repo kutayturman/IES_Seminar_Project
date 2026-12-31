@@ -6,6 +6,8 @@ module tb_dijkstra_core_overflow;
     localparam int DISTANCE_BITS = 64;
     localparam int WEIGHT_VALUE_BITS = 64;
     localparam int WEIGHT_ID_BITS = 2;
+    localparam int NUM_LANES = 4;
+    localparam int NUM_BANKS = 4; // Five vertices require at least one row-index bit.
     localparam int VERTEX_BITS = $clog2(NUM_VERTICES);
     localparam int DEGREE_BITS = $clog2(MAX_DEGREE + 1);
     localparam int MAX_SEEDS = NUM_VERTICES;
@@ -31,6 +33,7 @@ module tb_dijkstra_core_overflow;
     logic start = 1'b0;
     logic start_cycle_counter = 1'b0;
     logic [31:0] cycle_counter = 0;
+    logic [31:0] completed_cycles = 0;
     logic done;
     logic weight_write_en = 1'b0;
     logic [VERTEX_BITS-1:0] weight_write_addr = '0;
@@ -41,6 +44,11 @@ module tb_dijkstra_core_overflow;
     logic [VERTEX_BITS-1:0] seed_write_vertex = '0;
     logic [SEED_COUNT_BITS-1:0] seed_count = 2;
     logic can_enter_in;
+
+    logic [NUM_LANES-1:0][VERTEX_BITS-1:0] external_vertex_read_addr = '0;
+    logic [NUM_LANES-1:0][DISTANCE_BITS-1:0] vertex_distance;
+    logic [NUM_LANES-1:0][VERTEX_BITS-1:0] vertex_parent;
+    logic [NUM_LANES-1:0] vertex_discovered;
 
     vertex_id_t adjacency [0:NUM_VERTICES * MAX_DEGREE - 1];
     logic [DEGREE_BITS-1:0] degree [0:NUM_VERTICES - 1];
@@ -58,6 +66,8 @@ module tb_dijkstra_core_overflow;
         .WEIGHT_VALUE_BITS(WEIGHT_VALUE_BITS),
         .ADJ_FILE(ADJ_FILE),
         .MAX_SEEDS(MAX_SEEDS),
+        .NUM_LANES(NUM_LANES),
+        .NUM_BANKS(NUM_BANKS),
         .DEGREE_FILE(DEGREE_FILE)
     ) dut (
         .clk(clk),
@@ -72,6 +82,10 @@ module tb_dijkstra_core_overflow;
         .weight_write_addr(weight_write_addr),
         .weight_write_value(weight_write_value),
         .weight_write_id(weight_write_id),
+        .external_vertex_read_addr(external_vertex_read_addr),
+        .vertex_distance(vertex_distance),
+        .vertex_parent(vertex_parent),
+        .vertex_discovered(vertex_discovered),
         .done(done)
     );
 
@@ -157,7 +171,12 @@ module tb_dijkstra_core_overflow;
         max_distance = 0;
 
         for (int v = 0; v < NUM_VERTICES; v++) begin
-            actual = dut.vertex_state_ram.vertex_state[v];
+            // V4 exposes a synchronous read port in IDLE. Use lane 0.
+            external_vertex_read_addr[0] = VERTEX_BITS'(v);
+            @(negedge clk);
+            actual.discovered = vertex_discovered[0];
+            actual.distance   = vertex_distance[0];
+            actual.parent     = vertex_parent[0];
 
             if (expected_distance[v] == -1) begin
                 if (actual !== {1'b0, INFINITE_DISTANCE, NO_PARENT})
@@ -178,7 +197,8 @@ module tb_dijkstra_core_overflow;
                     // Any parent one hop closer along a real edge is valid.
                     if ($isunknown(actual.parent) || parent >= NUM_VERTICES)
                         $fatal(1, "Vertex %0d has an invalid parent ID: %h", v, actual.parent);
-                    if (!has_edge(parent, v) || expected_distance[parent] + vertex_weights[v] != expected_distance[v])
+                    if (expected_distance[parent] < 0 || !has_edge(parent, v) ||
+                        expected_distance[parent] + vertex_weights[v] != expected_distance[v])
                         $fatal(1, "Vertex %0d parent %0d is not on a weighted shortest path", v, parent);
                 end
             end
@@ -255,15 +275,16 @@ module tb_dijkstra_core_overflow;
             start_cycle_counter = 1'b0;
 
             @(negedge clk);
+            completed_cycles = cycle_counter;
+            wait (done === 1'b0);
+            @(negedge clk);
             check_results();
 
             $display("PASS: Query %0d checked all %0d vertices",
                     query + 1, NUM_VERTICES);
 
             $display("Query %0d completed after %0d cycles",
-                    query + 1, cycle_counter);
-
-            wait (done === 1'b0);
+                    query + 1, completed_cycles);
         end
 
         $finish;

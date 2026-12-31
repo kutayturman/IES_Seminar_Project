@@ -1,11 +1,11 @@
 # Dijkstra V4
 
-**Last updated:** 25 December 2026  
+**Last updated:** 31 December 2026  
 **Branch:** `dijkstra_v4`  
 
 V4 supports a configurable number of lanes and memory banks. This allows us to read multiple neighbors in parallel. The FIFO structure is still the same, and we enqueue one neighbor at a time.
 
-The current version uses 4 lanes and 8 banks. It passes simulation and implementation at 95 MHz.
+The final V4 configuration uses 4 lanes, 8 banks and 4 FIFOs. It passes RTL simulation, timing at 95 MHz and physical FPGA validation on the Cmod S7-25.
 
 ## Changes made in V4
 
@@ -48,39 +48,158 @@ Compared to V3, the final version needs 55.5% fewer cycles.
 
 All 1440 vertices passed the final testbench. The maximum distance was 278483471906873. All vertices were reachable.
 
+## RTL regression testing
+
+I reran the existing testbenches against the final V4 implementation.
+
+| Test | Reachable vertices | Unreachable vertices | Cycles | Result |
+|---|---:|---:|---:|---|
+| All vertices as seeds | 1,440 | 0 | 13,482 | PASS |
+| Single seed | 1,440 | 0 | 11,670 | PASS |
+| Two seeds, blocked vertices | 1,152 | 288 | 9,082 | PASS |
+| Only seeds eligible | 2 | 1,438 | 379 | PASS |
+| Single blocked seed | 1,153 | 287 | 9,411 | PASS |
+| Original MinorMiner query | 1,440 | 0 | 11,924 | PASS |
+| Overflow query 1 (5 vertices) | — | — | 33 | PASS |
+| Overflow query 2 (5 vertices) | — | — | 33 | PASS |
+
+All eight tests passed. The original search still takes 11924 cycles.
+
+## Multiple MinorMiner queries
+
+I tested the final 4 lane, 8 bank design on 14 captured MinorMiner queries from the same 1440 graph. The searches cover 1–28 seeds, 1–3 distinct cost classes and different numbers of reachable vertices.
+
+The CPU medians are from 11 executions per query on the Xeon CPU.
+
+| Call | Seeds | Cost classes | Reachable vertices | Cycles | FPGA latency (µs) | CPU median (µs) | Speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1 | 1,440 | 11,934 | 125.62 | 177.193 | 1.411x |
+| 2 | 1 | 2 | 1,440 | 12,050 | 126.84 | 143.813 | 1.134x |
+| 12 | 2 | 2 | 1,440 | 12,049 | 126.83 | 134.844 | 1.063x |
+| 15 | 1 | 2 | 1,440 | 11,895 | 125.21 | 132.683 | 1.060x |
+| 49 | 1 | 2 | 1,440 | 11,932 | 125.60 | 134.649 | 1.072x |
+| 56 | 4 | 3 | 1,440 | 11,694 | 123.09 | 137.627 | 1.118x |
+| 106 | 9 | 3 | 1,440 | 11,924 | 125.52 | 136.841 | 1.090x |
+| 167 | 7 | 3 | 1,440 | 12,073 | 127.08 | 140.983 | 1.109x |
+| 276 | 20 | 3 | 1,440 | 11,701 | 123.17 | 141.417 | 1.148x |
+| 1169 | 24 | 2 | 1,406 | 11,373 | 119.72 | 129.727 | 1.084x |
+| 1703 | 22 | 1 | 746 | 6,070 | 63.89 | 75.357 | 1.179x |
+| 2381 | 28 | 1 | 780 | 6,807 | 71.65 | 76.418 | 1.067x |
+| 2829 | 16 | 1 | 693 | 5,986 | 63.01 | 66.865 | 1.061x |
+| 2852 | 16 | 2 | 1,440 | 11,735 | 123.53 | 142.612 | 1.155x |
+
+- All 14 queries passed.
+- Mean cycle count: 10,658; range: 5,986–12,073 cycles.
+- Mean speedup vs Xeon medians: 1.125x (mean latency reduction: 10.65%).
+
+## Lane and bank scalability
+
+I changed only `NUM_LANES` and `NUM_BANKS` in the multi query testbench.
+
+### Average execution cycles
+
+| Lanes / banks | 2 | 4 | 8 | 16 | 32 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 20,873 | 20,873 | 20,873 | 20,873 | 20,873 |
+| 2 | 16,440 | 14,808 | 13,913 | 14,068 | 13,893 |
+| 4 | 15,683 | 13,711 | **10,659** | 11,508 | 10,328 |
+| 8 | 14,643 | 12,847 | 9,877 | 10,509 | 9,190 |
+| 16 | 14,932 | 13,045 | 9,549 | 10,411 | **8,761** |
+
+### Cycle speedup over the 1-lane, 2-bank configuration
+
+| Lanes / banks | 2 | 4 | 8 | 16 | 32 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1.00x | 1.00x | 1.00x | 1.00x | 1.00x |
+| 2 | 1.27x | 1.41x | 1.50x | 1.48x | 1.50x |
+| 4 | 1.33x | 1.52x | **1.96x** | 1.81x | 2.02x |
+| 8 | 1.43x | 1.62x | 2.11x | 1.99x | 2.27x |
+| 16 | 1.40x | 1.60x | 2.19x | 2.00x | **2.38x** |
+
+### Observations
+
+- With one lane increasing the number of banks does not reduce the cycle count.
+- With eight banks going from four to eight lanes reduces cycles by 7.33%.
+- With two or four banks 16 lanes are slower than eight lanes. Granted we have 11 bits
+- With 32 banks going from eight to 16 lanes reduces cycles by only 4.67%.
+- For every multi lane configuration, 16 banks perform worse than eight banks. 
+- The fastest configuration (16 lanes, 32 banks) requires 17.81% fewer cycles than the implemented 4 lane 8 bank design.
+
+## FPGA integration
+
+I added `fpga_top.sv` as the top level module. The Clocking Wizard generates a 95 MHz clock from the board's 12 MHz clock. VIO allows me to control reset and start, select a vertex, and see the cycle count.
+
+The top level loads the weight values, weight IDs, eligibility flags and seeds for the MinorMiner query. The adjacency and degree ROMs are initialized from the trace files.
+
+A 32 bit cycle counter records the number of cycles. The counter does not work during loading the query into the algorithm and reading the results with vio.
+
+## Physical FPGA validation
+
+The validation was repeated on the board.
+
+| Run | Condition | Vertices checked | Measured cycles | Kernel latency | Result |
+|---|---|---:|---:|---:|---|
+| 1 | Initial validated board run | 1,440 / 1,440 | 11,924 | 125.52 µs | PASS |
+| 2 | Without reset | 1,440 / 1,440 | 11,924 | 125.52 µs | PASS |
+| 3 | After reset | 1,440 / 1,440 | 11,924 | 125.52 µs | PASS |
+
+All 4320 vertex checks passed. The measured cycle count matches simulation in all three runs. No variation in the cycle count.
+
 ## CPU comparison
 
 | Implementation | Frequency | Search latency |
 |---|---:|---:|
-| MinorMiner CPU (measured median) | — | 139.615 µs |
-| V4 FPGA | 95 MHz | 125.52 µs |
-| V4 FPGA (100 MHz has not met timing) | 100 MHz | 119.24 µs |
+| MinorMiner CPU (original Xeon median) | — | 139.615 µs |
+| V4 FPGA (physical measurement) | 95 MHz | 125.52 µs |
+| V4 FPGA (hypothetical; timing not met) | 100 MHz | 119.24 µs |
 
-At 95 MHz, the FPGA is expected to be 1.11x faster than the CPU for the search itself. This is a 10.1% reduction in latency. We need a frequency of at least 85.41 MHz to beat the CPU benchmark.
+At 95 MHz, the FPGA needs 11,924 cycles, which is 125.52 µs. This is 1.11x speed of the CPU baseline for the search itself.
+
+### Additional CPU measurements (varied-cost query)
+
+I repeated the benchmark on four CPUs using the same 9 seed query as the FPGA test. For each run, the first two cycle counts were disregarded and the median of the remaining 11 was recorded.
+
+| CPU | Best measured median | FPGA speedup at 95 MHz |
+|---|---:|---:|
+| AMD Ryzen 5 7600 | 72.688 µs | 0.579x |
+| Intel Core Ultra 7 265K | 75.160 µs | 0.599x |
+| Intel Core i7-14700K | 109.357 µs | 0.871x |
+| Intel Xeon Platinum 8360Y | 125.612 µs | 1.001x |
+
+The FPGA matches the fastest measured Xeon result for this query but is slower than the other three CPUs. The original 1.11x speedup is compared to the Xeon measurement. You can check out `CPU_BENCHMARK_README.md` for the detailed CPU benchmark.
 
 ## Implementation results
 
-### Timing
+### Timing (post-route)
 
-| | Result |
-|---|---:|
-| Clock period | 10.526 ns (95 MHz) |
-| WNS | +0.071 ns |
-| TNS | 0.000 ns |
-| WHS | +0.188 ns |
-| Failing setup / hold endpoints | 0 / 0 |
-| Timing | PASS |
+| Metric | Core only (out of context) | Full FPGA design |
+|---|---:|---:|
+| Clock period | 10.526 ns | 10.526 ns |
+| Clock frequency | 95 MHz | 95 MHz |
+| WNS | +0.071 ns | +0.030 ns |
+| TNS | 0.000 ns | 0.000 ns |
+| WHS | +0.188 ns | +0.073 ns |
+| Failing setup / hold endpoints | 0 / 0 | 0 / 0 |
+| Timing | PASS | PASS |
 
-### Utilization
+### Utilization (post-route)
 
-| Resource | Used | Available | Utilization |
-|---|---:|---:|---:|
-| Slice LUTs | 4,680 | 14,600 | 32.1% |
-| Slice registers | 1,519 | 29,200 | 5.2% |
-| Slices | 1,395 | 3,650 | 38.2% |
-| BRAM tiles (36 Kb equivalents) | 36 | 45 | 80.0% |
+| Resource | Core only | Full FPGA design | Available | Full design utilization |
+|---|---:|---:|---:|---:|
+| Slice LUTs | 4,680 | 4,826 | 14,600 | 33.05% |
+| Slice registers | 1,519 | 3,080 | 29,200 | 10.55% |
+| Slices | 1,395 | 1,612 | 3,650 | 44.16% |
+| BRAM tiles (36 Kb equivalents) | 36 | 36 | 45 | 80.00% |
+| DSPs | — | 0 | 80 | 0.00% |
 
 BRAM usage is the main limitation if we want to increase the number of lanes and banks. Prefetching did not increase the BRAM usage compared to the previous 4/8 design.
+
+The final implementation reports are saved in the results directory:
+
+- `V4_FPGA_timing.rpt`
+- `V4_FPGA_utilization.rpt`
+- `V4_FPGA_drc.rpt`
+- `V4_FPGA_bus_skew.rpt`
 
 ## AI Usage
 
