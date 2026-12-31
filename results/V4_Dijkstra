@@ -120,9 +120,9 @@ I changed only `NUM_LANES` and `NUM_BANKS` in the multi query testbench.
 
 - With one lane increasing the number of banks does not reduce the cycle count.
 - With eight banks going from four to eight lanes reduces cycles by 7.33%.
-- With two or four banks 16 lanes are slower than eight lanes. Granted we have 11 bits
+- With two or four banks 16 lanes are slower than eight lanes. Granted we have 11 bits of degree so we technically max out our parallelism at eleven lanes.
 - With 32 banks going from eight to 16 lanes reduces cycles by only 4.67%.
-- For every multi lane configuration, 16 banks perform worse than eight banks. 
+- For every multi lane configuration, 16 banks perform worse than eight banks. I believe this is because of the the interaction between XOR bank addressing and the graph's vertex IDs. For example with four lanes, the number of conflicting neighbor groups increases from 389 to 1547. These conflicts require more cycles to access the same bank.
 - The fastest configuration (16 lanes, 32 banks) requires 17.81% fewer cycles than the implemented 4 lane 8 bank design.
 
 ## FPGA integration
@@ -203,4 +203,4 @@ The final implementation reports are saved in the results directory:
 
 ## AI Usage
 
-I used AI to help analyze the timing reports, grammar check my writing, format the READMEs and suggest optimizations. While AI generated code was not used, I used AI to brainstorm and optimize the design further. I integrated the changes and ran the simulations and implementation. 
+I used AI to help analyze the timing reports, grammar check my writing, format the READMEs and suggest optimizations. I used AI to brainstorm and optimize the design further. I integrated the changes and ran the simulations and implementation. 
